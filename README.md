@@ -152,6 +152,7 @@ function ag {
 | `/ekran` | IDE penceresinin o anki ekran görüntüsünü yollar (arka planda veya simge durumunda olsa bile) |
 | `/asagi_kaydir` | IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (`/asagi_kaydir 2` ile 2 ekran) |
 | `/yukari_kaydir` | IDE sohbetini tek seferde 1.5 ekran yukarı kaydırır (`/yukari_kaydir 2` ile 2 ekran) |
+| `/eklenti [no]` | Sohbetteki eklenti/kart butonlarını (`Add`, `Sign in`, `Enable` vb.) listeler veya tıklar |
 | `/onayla` | Bekleyen `Accept` / `Run` / `Allow` butonuna tıklar |
 | `/reddet` | Bekleyen onayı reddeder |
 | `/sec <no> [metin]` | IDE soru kartında seçenek işaretler (`/sec 1`, `/sec 1,3`, `/sec 4 özel cevap`) |
@@ -180,6 +181,10 @@ function ag {
 ---
 
 ## Sürüm notları ve çözülen hatalar
+
+### v1.5.0
+- **Eklenti / Kart Butonları (`Add`, `Sign in`, `Enable`, `Connect`, `Proceed`):** Ajan yanıtlarında çıkan `<plugin-card>` vb. kartlardaki butonlar otomatik algılanır ve Telegram'da doğrudan **tıklanabilir buton (Inline Keyboard)** olarak sorulur; ister mesajın altındaki butona dokunarak ister `/eklenti` / `/eklenti 1` komutuyla IDE'de tıklanabilir.
+- **Ardışık Adım (`Add` → `Sign in`) ve Onay Penceresi Takibi:** `Add` tıklandıktan sonra kart `Sign in` durumuna geçtiğinde tüm uzun yanıt tekrar gönderilmeden doğrudan yeni `🔑 Sign in` butonu düşer; IDE onay diyalogu (`Allow` / `Open`) açılırsa da tıklanabilir `✅ Onayla` / `❌ Reddet` butonları gelir.
 
 ### v1.4.0
 - **Arka planda ve simge durumunda ekran görüntüsü (`/ekran`):** Antigravity IDE başka pencerenin arkasında veya görev çubuğuna küçültülmüş olsa bile doğrudan CDP `Page.captureScreenshot` (ve gerekirse odağı çalmadan geçici geri getirme) ile anlık ekran görüntüsü alınır.

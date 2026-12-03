@@ -10,9 +10,16 @@ import time
 import urllib.parse
 import urllib.request
 from playwright.async_api import async_playwright
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, RetryAfter
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 from telegram.request import HTTPXRequest
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +66,7 @@ _prompt_lock: asyncio.Lock | None = None
 _active_tasks: set[asyncio.Task] = set()
 _bg_monitor_task: asyncio.Task | None = None
 _last_forwarded_resp_text: str = ""
+_last_plugin_sig: str = ""
 
 
 def get_prompt_lock() -> asyncio.Lock:
@@ -98,19 +106,22 @@ async def _scan_approval_buttons(page) -> dict:
                 """([approveList, rejectList]) => {
                     const approveSet = new Set(approveList);
                     const rejectSet = new Set(rejectList);
+                    const modalApproveSet = new Set(['open', 'continue', 'allow', 'sign in']);
+                    const modalRejectSet = new Set(['cancel']);
                     const norm = (s) => (s || '').trim().toLowerCase().replace(/\\s*\\([^)]*\\)$/, '').trim();
                     const out = { approve: [], reject: [] };
-                    for (const el of document.querySelectorAll('button, [role="button"]')) {
-                        if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"]')) continue;
+                    for (const el of document.querySelectorAll('button, [role="button"], a.monaco-button')) {
+                        if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"], [data-ag-q-btn], [data-ag-plugin-btn]')) continue;
                         if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
                         const rect = el.getBoundingClientRect();
                         if (rect.width < 10 || rect.height < 10) continue;
                         const rawTxt = (el.innerText || '').trim();
                         const txt = norm(rawTxt);
                         const aria = norm(el.getAttribute('aria-label'));
-                        if (approveSet.has(txt) || approveSet.has(aria)) {
+                        const inModal = !!el.closest('.monaco-dialog-box, [role="alertdialog"]');
+                        if (approveSet.has(txt) || approveSet.has(aria) || (inModal && (modalApproveSet.has(txt) || modalApproveSet.has(aria)))) {
                             out.approve.push(rawTxt || el.getAttribute('aria-label') || txt);
-                        } else if (rejectSet.has(txt) || rejectSet.has(aria)) {
+                        } else if (rejectSet.has(txt) || rejectSet.has(aria) || (inModal && (modalRejectSet.has(txt) || modalRejectSet.has(aria)))) {
                             out.reject.push(rawTxt || el.getAttribute('aria-label') || txt);
                         }
                     }
@@ -125,17 +136,32 @@ async def _scan_approval_buttons(page) -> dict:
     return found
 
 
+def _build_approval_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ Onayla", callback_data="appr:approve"),
+                InlineKeyboardButton("❌ Reddet", callback_data="appr:reject"),
+            ]
+        ]
+    )
+
+
 async def click_approval_button(page, mode: str) -> str | None:
-    priority = APPROVE_PRIORITY if mode == "approve" else REJECT_PRIORITY
+    base_priority = APPROVE_PRIORITY if mode == "approve" else REJECT_PRIORITY
+    modal_extra = ["open", "continue", "sign in"] if mode == "approve" else ["cancel"]
+    priority = base_priority + [x for x in modal_extra if x not in base_priority]
     targets = list(page.frames) + [page]
     for label in priority:
+        modal_only = label not in base_priority
         for target in targets:
             try:
                 clicked = await target.evaluate(
-                    """(wanted) => {
+                    """([wanted, modalOnly]) => {
                         const norm = (s) => (s || '').trim().toLowerCase().replace(/\\s*\\([^)]*\\)$/, '').trim();
-                        for (const el of document.querySelectorAll('button, [role="button"]')) {
-                            if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"]')) continue;
+                        for (const el of document.querySelectorAll('button, [role="button"], a.monaco-button')) {
+                            if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"], [data-ag-q-btn], [data-ag-plugin-btn]')) continue;
+                            if (modalOnly && !el.closest('.monaco-dialog-box, [role="alertdialog"]')) continue;
                             if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
                             const rect = el.getBoundingClientRect();
                             if (rect.width < 10 || rect.height < 10) continue;
@@ -149,7 +175,7 @@ async def click_approval_button(page, mode: str) -> str | None:
                         }
                         return null;
                     }""",
-                    label,
+                    [label, modal_only],
                 )
                 if clicked:
                     return clicked
@@ -353,14 +379,438 @@ async def _answer_question_prompt(page, action: str, nums: list[int] | None = No
     return f"Seçildi: {', '.join(chosen_labels)}"
 
 
+def _safe_callback_data(raw: str, max_bytes: int = 60) -> str:
+    encoded = raw.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return raw
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _plugin_cards_signature(cards: list[dict]) -> str:
+    if not cards:
+        return ""
+    return "|".join(
+        f"{c.get('title', '')}:{c.get('actionKey', '')}:{c.get('action', '')}"
+        for c in cards
+    )
+
+
+def _plugin_action_icon(action_key: str) -> str:
+    if action_key in ("sign in", "log in", "login", "authorize", "authenticate"):
+        return "🔑"
+    if action_key in ("add", "install"):
+        return "➕"
+    if action_key in ("connect", "reconnect"):
+        return "🔗"
+    if action_key in ("enable", "set up", "setup"):
+        return "⚡"
+    if action_key == "proceed":
+        return "▶️"
+    return "🔘"
+
+
+def _format_plugin_prompt(
+    cards: list[dict], header: str | None = None
+) -> tuple[str, InlineKeyboardMarkup]:
+    has_signin = any(
+        c.get("actionKey") in ("sign in", "log in", "login", "authorize", "authenticate")
+        for c in cards
+    )
+    if not header:
+        header = (
+            "🔑 IDE eklenti girişi (Sign in) bekliyor:"
+            if has_signin
+            else "🧩 IDE eklenti / kart aksiyonu bekliyor:"
+        )
+
+    lines = [header, ""]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    multi = len(cards) > 1
+
+    for c in cards:
+        idx = c["idx"]
+        title = c["title"]
+        desc = c.get("description", "")
+        action = c["action"]
+        action_key = c["actionKey"]
+        icon = _plugin_action_icon(action_key)
+
+        lines.append(f"{idx}. {title} — [{action}]")
+        if desc:
+            lines.append(f"   {desc}")
+
+        btn_prefix = f"{idx}. " if multi else ""
+        btn_label = f"{icon} {btn_prefix}{title} — {action}"
+        if len(btn_label) > 56:
+            btn_label = btn_label[:53] + "..."
+        cb_data = _safe_callback_data(f"plug:{idx}:{action_key}:{title}")
+        kb_rows.append([InlineKeyboardButton(btn_label, callback_data=cb_data)])
+
+    lines.append("")
+    lines.append(
+        "Aşağıdaki butona dokunarak veya /eklenti 1 yazarak IDE'de tıklayabilirsin:"
+    )
+    kb_rows.append([InlineKeyboardButton("✖️ Kapat", callback_data="plug:close")])
+    return "\n".join(lines), InlineKeyboardMarkup(kb_rows)
+
+
+async def _scan_plugin_cards(page) -> list[dict]:
+    """
+    Son ajan yanıtı içindeki eklenti/aksiyon kartlarını (<plugin-card> vb.)
+    ve üzerlerindeki aktif Add / Sign in / Enable / Connect / Proceed butonlarını tarar.
+    """
+    targets = list(page.frames) + [page]
+    for target in targets:
+        try:
+            cards = await target.evaluate(
+                r"""() => {
+                    const isVisible = (el) => {
+                        if (!el || !el.getBoundingClientRect) return false;
+                        const st = window.getComputedStyle(el);
+                        if (
+                            st.display === 'none' ||
+                            st.visibility === 'hidden' ||
+                            parseFloat(st.opacity) === 0 ||
+                            st.pointerEvents === 'none'
+                        ) {
+                            return false;
+                        }
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 16 && r.height >= 14;
+                    };
+
+                    const clearMarks = (root) => {
+                        if (!root || !root.querySelectorAll) return;
+                        root.querySelectorAll('[data-ag-plugin-btn]').forEach(e =>
+                            e.removeAttribute('data-ag-plugin-btn')
+                        );
+                        root.querySelectorAll('*').forEach(e => {
+                            if (e.shadowRoot) clearMarks(e.shadowRoot);
+                        });
+                    };
+                    clearMarks(document);
+
+                    const resps = Array.from(document.querySelectorAll('[data-testid="agent-response"]'));
+                    if (resps.length === 0) return [];
+                    const lastResp = resps[resps.length - 1];
+
+                    const rawCandidates = [];
+                    const walk = (root) => {
+                        if (!root || !root.querySelectorAll) return;
+                        for (const el of root.querySelectorAll('button, [role="button"], vscode-button, a.monaco-button')) {
+                            rawCandidates.push(el);
+                        }
+                        for (const el of root.querySelectorAll('*')) {
+                            if (el.shadowRoot) walk(el.shadowRoot);
+                        }
+                    };
+                    walk(lastResp);
+
+                    const exactActions = new Set([
+                        'add', 'install', 'sign in', 'log in', 'login',
+                        'connect', 'reconnect', 'enable', 'authorize',
+                        'authenticate', 'set up', 'setup', 'proceed'
+                    ]);
+                    const prefixActions = ['sign in ', 'log in ', 'connect ', 'install ', 'enable '];
+                    const busyWords = new Set([
+                        'adding', 'added', 'installing', 'installed',
+                        'signing in', 'signed in', 'connecting', 'connected',
+                        'enabling', 'enabled'
+                    ]);
+
+                    const norm = (s) => (s || '')
+                        .replace(/[\u2190-\u21ff\u25b6\u279c\u27a4↵]/g, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
+
+                    const getHostParent = (node) => {
+                        if (!node) return null;
+                        if (node.parentElement) return node.parentElement;
+                        const rn = node.getRootNode ? node.getRootNode() : null;
+                        return rn && rn.host ? rn.host : null;
+                    };
+
+                    const matchedEls = [];
+                    for (const el of rawCandidates) {
+                        if (!isVisible(el)) continue;
+                        if (
+                            el.disabled ||
+                            el.hasAttribute('disabled') ||
+                            el.getAttribute('aria-disabled') === 'true'
+                        ) {
+                            continue;
+                        }
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 320 || r.height > 80) continue;
+
+                        let anc = el;
+                        let skip = false;
+                        while (anc && anc !== lastResp) {
+                            if (
+                                anc.matches &&
+                                anc.matches(
+                                    'pre, code, [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"], [role="menu"], [role="menubar"], [data-ag-q-btn], [data-ag-q-opt]'
+                                )
+                            ) {
+                                skip = true;
+                                break;
+                            }
+                            anc = getHostParent(anc);
+                        }
+                        if (skip) continue;
+
+                        const rawLabel = norm(
+                            el.innerText || el.textContent || el.getAttribute('aria-label') || ''
+                        );
+                        if (!rawLabel || rawLabel.length > 36) continue;
+                        if (rawLabel.endsWith('...') || rawLabel.endsWith('…')) continue;
+                        const low = rawLabel.toLowerCase();
+                        if (busyWords.has(low)) continue;
+
+                        let actionKey = '';
+                        if (exactActions.has(low)) {
+                            actionKey = low;
+                        } else {
+                            const pref = prefixActions.find(p => low.startsWith(p));
+                            if (pref) actionKey = pref.trim();
+                        }
+                        if (!actionKey) continue;
+
+                        const hasInnerSame = rawCandidates.some(other => {
+                            if (other === el || !isVisible(other)) return false;
+                            const otherLow = norm(
+                                other.innerText || other.textContent || ''
+                            ).toLowerCase();
+                            if (otherLow !== low) return false;
+                            if (el.contains && el.contains(other)) return true;
+                            if (el.shadowRoot && el.shadowRoot.contains(other)) return true;
+                            return false;
+                        });
+                        if (hasInnerSame) continue;
+
+                        matchedEls.push({ el, rawLabel, actionKey, rect: r });
+                    }
+
+                    if (matchedEls.length === 0) return [];
+
+                    const containsAcrossShadow = (container, node) => {
+                        let cur = node;
+                        while (cur) {
+                            if (cur === container) return true;
+                            cur = getHostParent(cur);
+                        }
+                        return false;
+                    };
+
+                    return matchedEls.map((item, idx) => {
+                        const num = idx + 1;
+                        item.el.setAttribute('data-ag-plugin-btn', String(num));
+
+                        let cardLines = null;
+                        let cur = getHostParent(item.el);
+                        while (cur && cur !== lastResp && cur !== document.body) {
+                            if (
+                                cur.matches &&
+                                cur.matches('[data-markdown-root], [data-step-list="true"]')
+                            ) {
+                                break;
+                            }
+                            const cr = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
+                            if (cr && cr.height >= 32 && cr.height <= 260 && cr.width >= 150) {
+                                const otherCount = matchedEls.filter(
+                                    m => m.el !== item.el && containsAcrossShadow(cur, m.el)
+                                ).length;
+                                if (otherCount > 0) break;
+
+                                const rawCardTxt = (cur.innerText || cur.textContent || '').trim();
+                                const lines = rawCardTxt
+                                    .split('\n')
+                                    .map(s => s.trim())
+                                    .filter(Boolean);
+                                const nonBtnLines = lines.filter(
+                                    l => l.toLowerCase() !== item.rawLabel.toLowerCase()
+                                );
+                                if (nonBtnLines.length >= 1) {
+                                    cardLines = nonBtnLines;
+                                    const tag = (cur.tagName || '').toLowerCase();
+                                    if (tag.includes('plugin-card') || nonBtnLines.length >= 2) {
+                                        break;
+                                    }
+                                }
+                            }
+                            cur = getHostParent(cur);
+                        }
+
+                        let title = 'Eklenti';
+                        let description = '';
+                        if (cardLines && cardLines.length > 0) {
+                            title = cardLines[0];
+                            description = cardLines.slice(1).join(' ');
+                        }
+                        return {
+                            idx: num,
+                            title,
+                            description,
+                            action: item.rawLabel,
+                            actionKey: item.actionKey,
+                        };
+                    });
+                }"""
+            )
+            if cards:
+                return cards
+        except Exception:
+            continue
+    return []
+
+
+async def _click_plugin_card_button(
+    page,
+    idx: int | None = None,
+    action_key: str = "",
+    title_prefix: str = "",
+) -> dict | None:
+    """Eşleşen eklenti/kart aksiyon butonunu bulup IDE içinde tıklar."""
+    cards = await _scan_plugin_cards(page)
+    if not cards:
+        return None
+
+    chosen = None
+    tp = (title_prefix or "").strip().lower()
+    ak = (action_key or "").strip().lower()
+
+    if tp and ak:
+        for c in cards:
+            if c["actionKey"].lower() == ak and c["title"].lower().startswith(tp):
+                chosen = c
+                break
+    if chosen is None and ak and idx is not None:
+        for c in cards:
+            if c["idx"] == idx and c["actionKey"].lower() == ak:
+                chosen = c
+                break
+    if chosen is None and idx is not None:
+        for c in cards:
+            if c["idx"] == idx:
+                chosen = c
+                break
+    if chosen is None and len(cards) == 1 and idx is None:
+        chosen = cards[0]
+    if chosen is None:
+        return None
+
+    target_idx = str(chosen["idx"])
+    targets = list(page.frames) + [page]
+    for target in targets:
+        try:
+            loc = target.locator(f'[data-ag-plugin-btn="{target_idx}"]')
+            if await loc.count() > 0:
+                await loc.first.scroll_into_view_if_needed(timeout=2000)
+                try:
+                    await loc.first.click(timeout=3000)
+                except Exception:
+                    await loc.first.evaluate("el => el.click()")
+                return chosen
+        except Exception:
+            pass
+        try:
+            clicked_js = await target.evaluate(
+                """(wantedIdx) => {
+                    const findMarked = (root) => {
+                        if (!root || !root.querySelector) return null;
+                        const direct = root.querySelector(`[data-ag-plugin-btn="${wantedIdx}"]`);
+                        if (direct) return direct;
+                        for (const el of root.querySelectorAll('*')) {
+                            if (el.shadowRoot) {
+                                const sub = findMarked(el.shadowRoot);
+                                if (sub) return sub;
+                            }
+                        }
+                        return null;
+                    };
+                    const btn = findMarked(document);
+                    if (!btn) return false;
+                    btn.scrollIntoView({ block: 'center' });
+                    btn.click();
+                    return true;
+                }""",
+                target_idx,
+            )
+            if clicked_js:
+                return chosen
+        except Exception:
+            continue
+    return None
+
+
+async def _execute_plugin_click_and_followup(
+    page,
+    idx: int | None = None,
+    action_key: str = "",
+    title_prefix: str = "",
+) -> tuple[dict | None, str | None, InlineKeyboardMarkup | None]:
+    """
+    Eklenti butonuna tıklar; 'Add/Install' sonrasında 'Sign in' butonu veya
+    IDE onay penceresi açılırsa birkaç saniye bekleyip devam kartını da döndürür.
+    """
+    global _last_plugin_sig
+    before_cards = await _scan_plugin_cards(page)
+    before_sig = _plugin_cards_signature(before_cards)
+
+    clicked = await _click_plugin_card_button(
+        page, idx=idx, action_key=action_key, title_prefix=title_prefix
+    )
+    if not clicked:
+        return None, None, None
+
+    ak = clicked["actionKey"].lower()
+    wait_rounds = 8 if ak in ("add", "install", "enable", "connect", "reconnect") else 2
+
+    for _ in range(wait_rounds):
+        await asyncio.sleep(1.0)
+        approvals = await _scan_approval_buttons(page)
+        if approvals["approve"]:
+            labels = ", ".join(dict.fromkeys(approvals["approve"]))
+            followup_text = (
+                f"IDE onay penceresi açıldı ({labels}).\n"
+                "Onaylamak için aşağıdaki butona dokunabilir veya /onayla yazabilirsin."
+            )
+            return clicked, followup_text, _build_approval_keyboard()
+
+        after_cards = await _scan_plugin_cards(page)
+        after_sig = _plugin_cards_signature(after_cards)
+        if after_cards and after_sig != before_sig:
+            _last_plugin_sig = after_sig
+            f_text, f_kb = _format_plugin_prompt(
+                after_cards,
+                header=f"✅ '{clicked['title']} — {clicked['action']}' tamamlandı! Şimdi yeni adım açıldı:",
+            )
+            return clicked, f_text, f_kb
+        if not after_cards:
+            _last_plugin_sig = ""
+
+    return clicked, None, None
+
+
 async def check_auth(update: Update) -> bool:
     user = update.effective_user
     msg = update.effective_message
-    text = msg.text if msg and msg.text else ""
+    query = update.callback_query
+    if query:
+        log_payload = f"Callback={query.data}"
+    else:
+        log_payload = msg.text if msg and msg.text else ""
     uid = user.id if user else None
-    logger.info("[TELEGRAM] ID=%s | Mesaj=%s", uid, text)
+    logger.info("[TELEGRAM] ID=%s | %s", uid, log_payload)
     if ALLOWED_USER_ID is None or uid != ALLOWED_USER_ID:
-        if msg:
+        if query:
+            try:
+                await query.answer(
+                    f"Yetkisiz kullanıcı. ID: {uid}", show_alert=True
+                )
+            except Exception:
+                pass
+        elif msg:
             await msg.reply_text(f"Yetkisiz kullanıcı. Senin Telegram ID'n: {uid}")
         return False
     return True
@@ -542,6 +992,7 @@ HELP_TEXT = (
     "/ekran - IDE penceresinin anlık ekran görüntüsünü atar (arka planda veya simge durumunda olsa bile)\n"
     "/asagi_kaydir - IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (isteğe bağlı: /asagi_kaydir 2)\n"
     "/yukari_kaydir - IDE sohbetini tek seferde 1.5 ekran yukarı kaydırır (isteğe bağlı: /yukari_kaydir 2)\n"
+    "/eklenti [no] - IDE sohbetindeki eklenti/kart butonlarını (Add, Sign in, Enable vb.) listeler veya tıklar\n"
     "/onayla - IDE'de bekleyen Accept / Run onayını uygular\n"
     "/reddet - IDE'de bekleyen onayı reddeder (Reject)\n"
     "/sec <no> [metin] - IDE çoktan seçmeli soru sorduğunda seçenek işaretler (örn. /sec 1, /sec 1,3, /sec 4 özel cevap)\n"
@@ -845,9 +1296,10 @@ async def _safe_edit_status(wait_msg, new_text: str, last_status: str) -> str:
 
 
 async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status: str):
-    global _last_forwarded_resp_text
+    global _last_forwarded_resp_text, _last_plugin_sig
     msg = update.effective_message
     last_status = initial_status
+    plugin_cards_at_end: list[dict] = []
     try:
         async with get_prompt_lock():
             async with async_playwright() as p:
@@ -946,8 +1398,9 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                                     labels = ", ".join(dict.fromkeys(approvals["approve"]))
                                     await msg.reply_text(
                                         f"IDE onay bekliyor ({labels}).\n"
-                                        "Onaylamak için /onayla, reddetmek için /reddet, "
-                                        "ekranı görmek için /ekran yazabilirsin."
+                                        "Onaylamak için butona dokunabilir veya /onayla, reddetmek için /reddet, "
+                                        "ekranı görmek için /ekran yazabilirsin.",
+                                        reply_markup=_build_approval_keyboard(),
                                     )
                                     approval_notified = True
                             else:
@@ -982,6 +1435,8 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                                 stable_count += 1
                                 if stable_count >= 1:
                                     finished = True
+                                    await asyncio.sleep(0.3)
+                                    plugin_cards_at_end = await _scan_plugin_cards(page)
                                     break
                             else:
                                 stable_count = 0
@@ -1045,6 +1500,11 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
         except Exception:
             pass
         await send_chunked(update, last_text)
+        if plugin_cards_at_end:
+            sig = _plugin_cards_signature(plugin_cards_at_end)
+            _last_plugin_sig = sig
+            p_text, p_kb = _format_plugin_prompt(plugin_cards_at_end)
+            await msg.reply_text(p_text, reply_markup=p_kb)
     except asyncio.CancelledError:
         logger.info("Aktif prompt görevi iptal edildi.")
         try:
@@ -1103,6 +1563,159 @@ async def cmd_onayla(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_reddet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _handle_approval_command(update, "reject")
+
+
+async def cmd_eklenti(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    args = context.args or []
+    choice_num: int | None = None
+    if args:
+        raw = args[0].strip()
+        if not raw.isdigit() or int(raw) < 1:
+            await msg.reply_text("Kullanım: /eklenti (listeler) veya /eklenti 1 (1. kart butonuna tıklar)")
+            return
+        choice_num = int(raw)
+
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                if choice_num is None:
+                    cards = await _scan_plugin_cards(page)
+                    if not cards:
+                        await msg.reply_text(
+                            "Şu an IDE sohbetinde bekleyen bir eklenti/kart (Add, Sign in, Enable vb.) butonu görünmüyor."
+                        )
+                        return
+                    global _last_plugin_sig
+                    _last_plugin_sig = _plugin_cards_signature(cards)
+                    p_text, p_kb = _format_plugin_prompt(cards)
+                    await msg.reply_text(p_text, reply_markup=p_kb)
+                    return
+
+                clicked, f_text, f_kb = await _execute_plugin_click_and_followup(
+                    page, idx=choice_num
+                )
+            finally:
+                await browser.close()
+
+        if not clicked:
+            await msg.reply_text(
+                f"{choice_num} numaralı aktif bir eklenti/kart butonu bulunamadı. Kontrol için /eklenti yazabilirsin."
+            )
+            return
+
+        is_signin = clicked["actionKey"] in ("sign in", "log in", "login", "authorize", "authenticate")
+        ek_not = (
+            "\nNot: PC'de tarayıcı giriş ekranı açıldıysa hesabı seçebilir veya /ekran ile IDE'ye bakabilirsin."
+            if is_signin and not f_text
+            else ""
+        )
+        await msg.reply_text(f"✅ IDE'de tıklandı: {clicked['title']} — {clicked['action']}{ek_not}")
+        if f_text:
+            await msg.reply_text(f_text, reply_markup=f_kb)
+    except Exception as e:
+        logger.exception("/eklenti sırasında hata")
+        await msg.reply_text(f"Eklenti işlemi yapılamadı: {e}")
+
+
+async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    data = query.data
+
+    if data == "plug:close":
+        await query.answer("Kapatıldı.")
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        return
+
+    if data.startswith("appr:"):
+        mode = "approve" if data == "appr:approve" else "reject"
+        await query.answer("IDE'de uygulanıyor...")
+        try:
+            async with async_playwright() as p:
+                browser, page = await get_ide_page(p)
+                try:
+                    clicked = await click_approval_button(page, mode)
+                finally:
+                    await browser.close()
+            if clicked:
+                action_tr = "✅ Onaylandı" if mode == "approve" else "❌ Reddedildi"
+                try:
+                    orig = (query.message.text or "") if query.message else ""
+                    await query.edit_message_text(f"{orig}\n\n{action_tr}: {clicked}")
+                except Exception:
+                    if query.message:
+                        await query.message.reply_text(f"{action_tr}: {clicked}")
+            else:
+                if query.message:
+                    await query.message.reply_text("Şu an IDE'de bekleyen bir onay/red butonu bulunamadı.")
+        except Exception as e:
+            logger.exception("Onay butonu callback hatası")
+            if query.message:
+                await query.message.reply_text(f"İşlem yapılamadı: {e}")
+        return
+
+    if data.startswith("plug:"):
+        parts = data.split(":", 3)
+        idx = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+        action_key = parts[2] if len(parts) > 2 else ""
+        title_prefix = parts[3] if len(parts) > 3 else ""
+
+        await query.answer("IDE'de tıklanıyor...")
+        try:
+            async with async_playwright() as p:
+                browser, page = await get_ide_page(p)
+                try:
+                    clicked, f_text, f_kb = await _execute_plugin_click_and_followup(
+                        page,
+                        idx=idx,
+                        action_key=action_key,
+                        title_prefix=title_prefix,
+                    )
+                finally:
+                    await browser.close()
+
+            if not clicked:
+                if query.message:
+                    await query.message.reply_text(
+                        "Bu eklenti/aksiyon butonu artık IDE'de aktif görünmüyor (zaten tıklanmış olabilir). "
+                        "Güncel durum için /eklenti veya /ekran yazabilirsin."
+                    )
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                return
+
+            is_signin = clicked["actionKey"] in ("sign in", "log in", "login", "authorize", "authenticate")
+            ek_not = (
+                "\n(PC'de tarayıcı giriş penceresi açıldıysa girişi tamamlayabilir veya /ekran ile bakabilirsin.)"
+                if is_signin and not f_text
+                else ""
+            )
+            done_line = f"✅ IDE'de tıklandı: {clicked['title']} — {clicked['action']}{ek_not}"
+            try:
+                orig = (query.message.text or "") if query.message else ""
+                await query.edit_message_text(f"{orig}\n\n{done_line}")
+            except Exception:
+                if query.message:
+                    await query.message.reply_text(done_line)
+
+            if f_text and query.message:
+                await query.message.reply_text(f_text, reply_markup=f_kb)
+        except Exception as e:
+            logger.exception("Eklenti callback sırasında hata")
+            if query.message:
+                await query.message.reply_text(f"Butona tıklanamadı: {e}")
 
 
 async def cmd_sec(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1477,9 +2090,10 @@ async def _get_latest_ide_turn(frame) -> dict:
 async def _ide_background_monitor(application: Application):
     """
     Telegram'dan mesaj atılmasa bile IDE'yi (PC'den sohbetleri) arka planda izler;
-    yeni yanıtları, onay butonlarını ve çoktan seçmeli soru kartlarını Telegram'a iletir.
+    yeni yanıtları, onay butonlarını, soru kartlarını ve eklenti (Add / Sign in)
+    kartlarını Telegram'a iletir.
     """
-    global _last_forwarded_resp_text
+    global _last_forwarded_resp_text, _last_plugin_sig
     initialized = False
     prev_text = ""
     stable_text = ""
@@ -1530,9 +2144,10 @@ async def _ide_background_monitor(application: Application):
                                 chat_id=ALLOWED_USER_ID,
                                 text=(
                                     f"IDE onay bekliyor ({labels}).\n"
-                                    "Onaylamak için /onayla, reddetmek için /reddet, "
+                                    "Onaylamak için butona dokunabilir veya /onayla, reddetmek için /reddet, "
                                     "ekranı görmek için /ekran yazabilirsin."
                                 ),
+                                reply_markup=_build_approval_keyboard(),
                             )
                     else:
                         last_approval_sig = ""
@@ -1565,27 +2180,59 @@ async def _ide_background_monitor(application: Application):
 
                     # 3. PC'den üretilen yeni IDE yanıtı tamamlandıysa Telegram'a gönder
                     txt = turn["text"]
+                    cards_now = [] if (turn["working"] or cancel_active) else await _scan_plugin_cards(page)
+
                     if turn["working"] or cancel_active:
                         stable_hits = 0
                         stable_text = txt
                     elif txt and txt != prev_text and txt != _last_forwarded_resp_text:
-                        if txt == stable_text:
-                            stable_hits += 1
-                        else:
-                            stable_text = txt
-                            stable_hits = 0
+                        # Yalnızca en alttaki eklenti kartı durumu (örn. Add -> Sign in) değiştiyse
+                        # koca yanıt metnini baştan tekrar atma, sadece yeni buton kartını bildir.
+                        only_card_mutated = False
+                        if cards_now and prev_text and len(prev_text) > 200 and len(txt) > 200:
+                            common_check_len = min(len(prev_text), len(txt)) - 160
+                            if common_check_len > 100 and txt[:common_check_len] == prev_text[:common_check_len]:
+                                only_card_mutated = True
 
-                        if stable_hits >= 1:
-                            u_txt = turn["userText"]
-                            if u_txt:
-                                kisa_soru = (u_txt[:75] + "...") if len(u_txt) > 75 else u_txt
-                                payload = f"💻 IDE Yanıtı ({kisa_soru}):\n\n{txt}"
-                            else:
-                                payload = f"💻 IDE Yanıtı:\n\n{txt}"
-                            await _send_bot_chunked(application.bot, ALLOWED_USER_ID, payload)
+                        if only_card_mutated:
                             prev_text = txt
                             _last_forwarded_resp_text = txt
                             stable_hits = 0
+                        else:
+                            if txt == stable_text:
+                                stable_hits += 1
+                            else:
+                                stable_text = txt
+                                stable_hits = 0
+
+                            if stable_hits >= 1:
+                                u_txt = turn["userText"]
+                                if u_txt:
+                                    kisa_soru = (u_txt[:75] + "...") if len(u_txt) > 75 else u_txt
+                                    payload = f"💻 IDE Yanıtı ({kisa_soru}):\n\n{txt}"
+                                else:
+                                    payload = f"💻 IDE Yanıtı:\n\n{txt}"
+                                await _send_bot_chunked(application.bot, ALLOWED_USER_ID, payload)
+                                prev_text = txt
+                                _last_forwarded_resp_text = txt
+                                stable_hits = 0
+
+                    # 4. Eklenti / kart aksiyon butonları (Add, Sign in, Enable vb.)
+                    if not turn["working"] and not cancel_active and (
+                        not txt or txt == prev_text or txt == _last_forwarded_resp_text
+                    ):
+                        if cards_now:
+                            p_sig = _plugin_cards_signature(cards_now)
+                            if p_sig != _last_plugin_sig:
+                                _last_plugin_sig = p_sig
+                                p_text, p_kb = _format_plugin_prompt(cards_now)
+                                await application.bot.send_message(
+                                    chat_id=ALLOWED_USER_ID,
+                                    text=p_text,
+                                    reply_markup=p_kb,
+                                )
+                        else:
+                            _last_plugin_sig = ""
                 finally:
                     await browser.close()
         except asyncio.CancelledError:
@@ -1603,6 +2250,7 @@ async def post_init(application: Application):
             BotCommand("ekran", "IDE ekran görüntüsü gönder (arka planda bile)"),
             BotCommand("asagi_kaydir", "IDE sohbetini 1.5 ekran aşağı kaydır"),
             BotCommand("yukari_kaydir", "IDE sohbetini 1.5 ekran yukarı kaydır"),
+            BotCommand("eklenti", "Eklenti kartındaki Add / Sign in butonuna tıkla"),
             BotCommand("onayla", "IDE'de bekleyen Accept/Run onayını uygula"),
             BotCommand("reddet", "IDE'de bekleyen onayı reddet"),
             BotCommand("sec", "IDE soru kartında seçenek işaretle (/sec 1)"),
@@ -1802,201 +2450,6 @@ def _find_antigravity_exe(preferred: str | None = None) -> str | None:
     return None
 
 
-async def _scan_question_prompt(page) -> dict | None:
-    """IDE sohbetinde çoktan seçmeli / 'Waiting for user input' kartı açık mı tarar."""
-    targets = list(page.frames) + [page]
-    for target in targets:
-        try:
-            res = await target.evaluate(
-                r"""() => {
-                    const isVisible = (el) => {
-                        if (!el) return false;
-                        const st = window.getComputedStyle(el);
-                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
-                        const r = el.getBoundingClientRect();
-                        return r.width > 10 && r.height > 10;
-                    };
-
-                    document.querySelectorAll('[data-ag-q-opt],[data-ag-q-btn]').forEach(e => {
-                        e.removeAttribute('data-ag-q-opt');
-                        e.removeAttribute('data-ag-q-btn');
-                    });
-
-                    // "Waiting for user input" başlığını içeren en dar görünür kartı bul
-                    let headerEl = null;
-                    for (const el of document.querySelectorAll('div, span, p, h1, h2, h3, h4, h5, h6')) {
-                        if (!isVisible(el)) continue;
-                        const t = (el.innerText || '').trim();
-                        if (/^waiting for user input$/i.test(t)) {
-                            headerEl = el;
-                            break;
-                        }
-                    }
-                    if (!headerEl) return null;
-
-                    let card = headerEl.parentElement;
-                    while (card && card !== document.body) {
-                        const txt = (card.innerText || '');
-                        const r = card.getBoundingClientRect();
-                        const hasNumbered = /\n\s*1\s*\n/.test(txt) || /^\s*1\s*\n/m.test(txt);
-                        const hasBtns = Array.from(card.querySelectorAll('button, [role="button"]'))
-                            .some(b => /^(skip|continue|submit)$/i.test((b.innerText || '').trim()));
-                        if (r.height > 110 && r.width > 180 && (hasNumbered || hasBtns)) break;
-                        card = card.parentElement;
-                    }
-                    if (!card || card === document.body) return null;
-
-                    const cardText = (card.innerText || '').trim();
-                    const pageMatch = cardText.match(/\b(\d+\s*\/\s*\d+)\b/);
-                    const pageInfo = pageMatch ? pageMatch[1].replace(/\s+/g, '') : '';
-
-                    // Skip / Continue / Submit butonlarını etiketle
-                    const buttons = [];
-                    for (const b of card.querySelectorAll('button, [role="button"]')) {
-                        if (!isVisible(b)) continue;
-                        const bt = (b.innerText || '').trim();
-                        const low = bt.toLowerCase().replace(/\s*↵$/, '').trim();
-                        if (['skip', 'continue', 'submit'].includes(low)) {
-                            const disabled = !!(b.disabled || b.getAttribute('aria-disabled') === 'true');
-                            b.setAttribute('data-ag-q-btn', low);
-                            buttons.push({ name: low, label: bt, disabled });
-                        }
-                    }
-
-                    // Numaralı seçenek satırlarını bul (en dar kapsayıcıyı al)
-                    const candByNum = new Map();
-                    const allEls = Array.from(card.querySelectorAll('button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], [tabindex], li, label, div'));
-                    for (const el of allEls) {
-                        if (!isVisible(el)) continue;
-                        const txt = (el.innerText || '').trim();
-                        const m = txt.match(/^(\d{1,2})\s*\n+([\s\S]+)$/);
-                        if (!m) continue;
-                        const num = parseInt(m[1], 10);
-                        if (num < 1 || num > 20) continue;
-                        let body = m[2].trim();
-                        // Kartın tamamını veya altındaki başka numaraları kapsıyorsa atla
-                        if (/\n\s*\d{1,2}\s*\n/.test(body)) continue;
-                        // Alt düğmede aynı numaralı daha dar bir eleman varsa bunu atla
-                        const hasTighter = Array.from(el.querySelectorAll('*')).some(ch => {
-                            if (!isVisible(ch)) return false;
-                            const ct = (ch.innerText || '').trim();
-                            return ct === txt && ch.getBoundingClientRect().height <= el.getBoundingClientRect().height;
-                        });
-                        if (hasTighter) continue;
-                        const prev = candByNum.get(num);
-                        if (!prev || el.getBoundingClientRect().height < prev.rect.height) {
-                            const hasInput = !!el.querySelector('input, textarea, [contenteditable="true"]');
-                            candByNum.set(num, { el, num, text: body, hasInput, rect: el.getBoundingClientRect() });
-                        }
-                    }
-
-                    const options = Array.from(candByNum.values())
-                        .sort((a, b) => a.num - b.num)
-                        .map(o => {
-                            o.el.setAttribute('data-ag-q-opt', String(o.num));
-                            return { num: o.num, text: o.text.replace(/\s+/g, ' ').trim(), hasInput: o.hasInput };
-                        });
-
-                    if (options.length === 0 && buttons.length === 0) return null;
-
-                    // Soru metnini ayıkla
-                    let qLines = cardText.split('\n').map(s => s.trim()).filter(Boolean);
-                    const firstOptText = options.length > 0 ? options[0].text.slice(0, 30) : '';
-                    const cleaned = [];
-                    for (const line of qLines) {
-                        if (/^waiting for user input$/i.test(line)) continue;
-                        if (/^asking \d+ questions?$/i.test(line)) continue;
-                        if (/^\d+\s*\/\s*\d+$/.test(line)) continue;
-                        if (/^[←→v×x]$/i.test(line)) continue;
-                        if (/^(skip|continue|submit)(\s*↵)?$/i.test(line)) continue;
-                        if (options.some(o => line === String(o.num) || (firstOptText && line.startsWith(firstOptText.slice(0, 20))))) break;
-                        cleaned.push(line);
-                    }
-                    const question = cleaned.join(' ').trim();
-                    const sig = `${pageInfo}|${question.slice(0, 60)}|${options.map(o => o.num).join(',')}`;
-                    return { signature: sig, page: pageInfo, question, options, buttons };
-                }"""
-            )
-            if res:
-                return res
-        except Exception:
-            continue
-    return None
-
-
-async def _answer_question_prompt(page, action: str, nums: list[int] | None = None, custom_text: str = "") -> str:
-    """IDE'deki soru kartında seçenek işaretler, özel metin yazar veya Skip/Continue tıklar."""
-    q_info = await _scan_question_prompt(page)
-    if not q_info:
-        raise RuntimeError("Şu an IDE'de bekleyen çoktan seçmeli soru kartı bulunamadı.")
-
-    targets = list(page.frames) + [page]
-    target_frame = None
-    for t in targets:
-        try:
-            if await t.locator('[data-ag-q-opt], [data-ag-q-btn]').count() > 0:
-                target_frame = t
-                break
-        except Exception:
-            continue
-
-    if target_frame is None:
-        raise RuntimeError("Soru kartı etkileşim alanı bulunamadı.")
-
-    if action == "skip":
-        btn = target_frame.locator('[data-ag-q-btn="skip"]')
-        if await btn.count() == 0:
-            raise RuntimeError("Kartta 'Skip' butonu bulunamadı.")
-        await btn.first.click()
-        return "Soru atlandı (Skip)."
-
-    if action == "continue":
-        for name in ("continue", "submit"):
-            btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
-            if await btn.count() > 0:
-                await btn.first.click()
-                return f"Devam edildi ({name.capitalize()})."
-        raise RuntimeError("Kartta 'Continue' veya 'Submit' butonu bulunamadı.")
-
-    if not nums:
-        raise RuntimeError("En az bir seçenek numarası belirtmelisin (örn. /sec 1).")
-
-    valid_nums = {o["num"] for o in q_info["options"]}
-    invalid = [n for n in nums if n not in valid_nums]
-    if invalid:
-        raise RuntimeError(f"Geçersiz seçenek numarası: {invalid}. Mevcut seçenekler: {sorted(valid_nums)}")
-
-    chosen_labels = []
-    for n in nums:
-        opt_loc = target_frame.locator(f'[data-ag-q-opt="{n}"]')
-        if await opt_loc.count() == 0:
-            raise RuntimeError(f"{n}. seçenek IDE'de bulunamadı.")
-        await opt_loc.first.click()
-        await asyncio.sleep(0.2)
-        if custom_text and n == nums[-1]:
-            inp = opt_loc.first.locator('input, textarea, [contenteditable="true"]')
-            if await inp.count() == 0:
-                # Bazı kartlarda input seçildikten sonra kardeş/alt öğede açılır
-                inp = target_frame.locator('input[type="text"], textarea, [contenteditable="true"]').last
-            if await inp.count() > 0 and await inp.first.is_visible():
-                await inp.first.click()
-                await inp.first.fill(custom_text)
-                await asyncio.sleep(0.2)
-        chosen_labels.append(str(n))
-
-    await asyncio.sleep(0.35)
-    # Çoklu seçim veya çoklu soruda Continue/Submit aktifse otomatik ilerle
-    for name in ("continue", "submit"):
-        btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
-        if await btn.count() > 0 and await btn.first.is_visible():
-            disabled = await btn.first.get_attribute("aria-disabled") == "true" or await btn.first.is_disabled()
-            if not disabled:
-                await btn.first.click()
-                return f"Seçildi ({', '.join(chosen_labels)}) ve '{name.capitalize()}' tıklandı."
-
-    return f"Seçildi: {', '.join(chosen_labels)}"
-
-
 def _launch_antigravity(exe_path: str, port: int) -> None:
     args = [exe_path, f"--remote-debugging-port={port}"]
     if os.name == "nt":
@@ -2175,6 +2628,7 @@ def main():
     app.add_handler(CommandHandler("ekran", cmd_ekran))
     app.add_handler(CommandHandler("asagi_kaydir", cmd_asagi_kaydir))
     app.add_handler(CommandHandler("yukari_kaydir", cmd_yukari_kaydir))
+    app.add_handler(CommandHandler("eklenti", cmd_eklenti))
     app.add_handler(CommandHandler("onayla", cmd_onayla))
     app.add_handler(CommandHandler("reddet", cmd_reddet))
     app.add_handler(CommandHandler("sec", cmd_sec))
@@ -2182,6 +2636,7 @@ def main():
     app.add_handler(CommandHandler("devam", cmd_devam))
     app.add_handler(CommandHandler("iptal", cmd_iptal))
     app.add_handler(CommandHandler("restart", cmd_restart))
+    app.add_handler(CallbackQueryHandler(handle_callback_query))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt))
     app.add_error_handler(error_handler)
     logger.info("Telegram - Antigravity köprüsü aktif. Telegram'dan mesaj gönderebilirsin...")
