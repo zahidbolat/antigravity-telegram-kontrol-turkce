@@ -51,9 +51,12 @@ RESTART_MARKER = os.path.join(BASE_DIR, ".restarted")
 # Uzun süren ajan görevleri için maksimum bekleme süresi (30 dakika)
 MAX_WAIT_SECONDS = 1800
 POLL_INTERVAL = 1.5
+BG_POLL_INTERVAL = 2.5
 PROGRESS_INTERVAL = 15.0
 _prompt_lock: asyncio.Lock | None = None
 _active_tasks: set[asyncio.Task] = set()
+_bg_monitor_task: asyncio.Task | None = None
+_last_forwarded_resp_text: str = ""
 
 
 def get_prompt_lock() -> asyncio.Lock:
@@ -661,6 +664,7 @@ async def _safe_edit_status(wait_msg, new_text: str, last_status: str) -> str:
 
 
 async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status: str):
+    global _last_forwarded_resp_text
     msg = update.effective_message
     last_status = initial_status
     try:
@@ -845,6 +849,7 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                 "30 dk bekleme süresi doldu; işlem IDE'de sürüyor olabilir (/durum veya /ekran ile bakabilirsin)."
             )
             if last_text:
+                _last_forwarded_resp_text = last_text
                 await send_chunked(update, last_text)
             try:
                 await wait_msg.delete()
@@ -853,6 +858,7 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
             return
 
         logger.info("Yanıt hazır (%d karakter), Telegram'a gönderiliyor.", len(last_text))
+        _last_forwarded_resp_text = last_text
         try:
             await wait_msg.delete()
         except Exception:
@@ -1247,6 +1253,166 @@ async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.application.stop_running()
 
 
+async def _send_bot_chunked(bot, chat_id: int, text: str):
+    if not text:
+        return
+    for i in range(0, len(text), 4000):
+        await bot.send_message(chat_id=chat_id, text=text[i : i + 4000])
+
+
+async def _get_latest_ide_turn(frame) -> dict:
+    """PC veya Telegram kaynaklı son IDE mesajının anlık durumunu okur."""
+    return await frame.evaluate(
+        """() => {
+            const users = Array.from(document.querySelectorAll('[data-testid="user-message"]'));
+            const userText = users.length > 0 ? (users[users.length - 1].innerText || '').trim() : '';
+            const resps = Array.from(document.querySelectorAll('[data-testid="agent-response"]'));
+            if (resps.length === 0) {
+                return { userText, working: false, cancelled: false, text: '' };
+            }
+            const last = resps[resps.length - 1];
+            const sr = (last.querySelector('h6.sr-only')?.innerText || '').toLowerCase();
+            const working = sr.includes('working');
+            const rawAll = (last.innerText || '').toLowerCase();
+            const cancelled = rawAll.includes('user cancelled agent execution');
+            const mdNodes = Array.from(last.querySelectorAll('[data-markdown-root]'))
+                .filter(n => !n.closest('[data-testid="worked-for-collapsible"]'));
+            let text = '';
+            if (mdNodes.length > 0) {
+                text = mdNodes.map(n => (n.innerText || '').trim()).filter(Boolean).join('\\n\\n');
+            } else {
+                const stepList = last.querySelector('[data-step-list="true"]');
+                if (stepList) {
+                    const clone = stepList.cloneNode(true);
+                    clone.querySelectorAll('[data-testid="worked-for-collapsible"], .sr-only').forEach(e => e.remove());
+                    text = (clone.innerText || '').trim();
+                }
+            }
+            return { userText, working, cancelled, text: text.trim() };
+        }"""
+    )
+
+
+async def _ide_background_monitor(application: Application):
+    """
+    Telegram'dan mesaj atılmasa bile IDE'yi (PC'den sohbetleri) arka planda izler;
+    yeni yanıtları, onay butonlarını ve çoktan seçmeli soru kartlarını Telegram'a iletir.
+    """
+    global _last_forwarded_resp_text
+    initialized = False
+    prev_text = ""
+    stable_text = ""
+    stable_hits = 0
+    last_approval_sig = ""
+    last_question_sig = ""
+
+    while True:
+        await asyncio.sleep(BG_POLL_INTERVAL)
+        if get_prompt_lock().locked():
+            if _last_forwarded_resp_text:
+                prev_text = _last_forwarded_resp_text
+            stable_hits = 0
+            continue
+
+        try:
+            async with async_playwright() as p:
+                browser, page = await get_ide_page(p)
+                try:
+                    frame, _ = await find_chat_box(page)
+                    if not frame:
+                        continue
+
+                    turn = await _get_latest_ide_turn(frame)
+                    cancel_btn = frame.locator(
+                        '[data-tooltip-id="input-send-button-cancel-tooltip"]'
+                    )
+                    cancel_active = (
+                        await cancel_btn.count() > 0
+                        and await cancel_btn.first.is_visible()
+                    )
+
+                    if not initialized:
+                        initialized = True
+                        if not turn["working"] and not cancel_active and turn["text"]:
+                            prev_text = turn["text"]
+                            if not _last_forwarded_resp_text:
+                                _last_forwarded_resp_text = turn["text"]
+
+                    # 1. Bekleyen onay butonları (PC sohbetlerinde de bildir)
+                    approvals = await _scan_approval_buttons(page)
+                    if approvals["approve"]:
+                        sig = "|".join(dict.fromkeys(approvals["approve"]))
+                        if sig != last_approval_sig:
+                            last_approval_sig = sig
+                            labels = ", ".join(dict.fromkeys(approvals["approve"]))
+                            await application.bot.send_message(
+                                chat_id=ALLOWED_USER_ID,
+                                text=(
+                                    f"IDE onay bekliyor ({labels}).\n"
+                                    "Onaylamak için /onayla, reddetmek için /reddet, "
+                                    "ekranı görmek için /ekran yazabilirsin."
+                                ),
+                            )
+                    else:
+                        last_approval_sig = ""
+
+                    # 2. Çoktan seçmeli soru kartı (PC sohbetlerinde de bildir)
+                    q_info = await _scan_question_prompt(page)
+                    if q_info:
+                        if q_info["signature"] != last_question_sig:
+                            last_question_sig = q_info["signature"]
+                            baslik = (
+                                f"IDE soru soruyor ({q_info['page']}):"
+                                if q_info["page"]
+                                else "IDE soru soruyor:"
+                            )
+                            secenek_metni = "\n".join(
+                                f"{o['num']}. {o['text']}" for o in q_info["options"]
+                            )
+                            await application.bot.send_message(
+                                chat_id=ALLOWED_USER_ID,
+                                text=(
+                                    f"{baslik}\n{q_info['question']}\n\n"
+                                    f"{secenek_metni}\n\n"
+                                    "Seçmek için: /sec 1 (çoklu: /sec 1,2)\n"
+                                    "Özel metin için: /sec 4 <yazın>\n"
+                                    "Atlamak için: /atla | Devam: /devam"
+                                ),
+                            )
+                    else:
+                        last_question_sig = ""
+
+                    # 3. PC'den üretilen yeni IDE yanıtı tamamlandıysa Telegram'a gönder
+                    txt = turn["text"]
+                    if turn["working"] or cancel_active:
+                        stable_hits = 0
+                        stable_text = txt
+                    elif txt and txt != prev_text and txt != _last_forwarded_resp_text:
+                        if txt == stable_text:
+                            stable_hits += 1
+                        else:
+                            stable_text = txt
+                            stable_hits = 0
+
+                        if stable_hits >= 1:
+                            u_txt = turn["userText"]
+                            if u_txt:
+                                kisa_soru = (u_txt[:75] + "...") if len(u_txt) > 75 else u_txt
+                                payload = f"💻 IDE Yanıtı ({kisa_soru}):\n\n{txt}"
+                            else:
+                                payload = f"💻 IDE Yanıtı:\n\n{txt}"
+                            await _send_bot_chunked(application.bot, ALLOWED_USER_ID, payload)
+                            prev_text = txt
+                            _last_forwarded_resp_text = txt
+                            stable_hits = 0
+                finally:
+                    await browser.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("Arka plan IDE izleyici uyarısı: %s", e)
+
+
 async def post_init(application: Application):
     await application.bot.set_my_commands(
         [
@@ -1279,8 +1445,17 @@ async def post_init(application: Application):
     except Exception as e:
         logger.warning("Başlangıç bildirimi gönderilemedi: %s", e)
 
+    global _bg_monitor_task
+    _bg_monitor_task = asyncio.create_task(_ide_background_monitor(application))
+
 
 async def post_shutdown(application: Application):
+    if _bg_monitor_task and not _bg_monitor_task.done():
+        _bg_monitor_task.cancel()
+        try:
+            await _bg_monitor_task
+        except asyncio.CancelledError:
+            pass
     pending = [t for t in list(_active_tasks) if not t.done()]
     for t in pending:
         t.cancel()

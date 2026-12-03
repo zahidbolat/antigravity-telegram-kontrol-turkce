@@ -179,6 +179,9 @@ function ag {
 
 ## Sürüm notları ve çözülen hatalar
 
+### v1.3.0
+- **PC sohbetleri de Telegram'a düşer:** Telegram'dan uzun süre mesaj atmasan bile bilgisayardan IDE'de başlattığın sohbetlerin yanıtları, onay butonları ve çoktan seçmeli soru kartları arka plan izleyicisiyle otomatik olarak Telegram'a iletilir.
+
 ### v1.2.0
 - **Çoktan seçmeli IDE soruları Telegram'a geliyor:** Ajan `Waiting for user input` (tek veya çok sayfalı `1/2`, `2/2` soru kartı) açtığında soru ve numaralı seçenekler doğrudan Telegram'a bildirim olarak düşer.
 - **Uzaktan yanıtlama komutları:** `/sec <no>` (veya çoklu `/sec 1,3`, özel metin `/sec 4 ...`), `/atla` (`Skip`) ve `/devam` (`Continue`/`Submit`) komutları eklendi.
