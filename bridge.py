@@ -294,10 +294,12 @@ async def get_last_agent_response(frame, prev_max_step: int) -> dict:
                 }
             }
             if (!last) {
-                return { userSent: !!newUser, ready: false, working: true, text: '' };
+                return { userSent: !!newUser, ready: false, working: true, cancelled: false, text: '' };
             }
             const sr = (last.querySelector('h6.sr-only')?.innerText || '').toLowerCase();
             const working = sr.includes('working');
+            const rawAll = (last.innerText || '').toLowerCase();
+            const cancelled = rawAll.includes('user cancelled agent execution');
             const mdNodes = Array.from(last.querySelectorAll('[data-markdown-root]'))
                 .filter(n => !n.closest('[data-testid="worked-for-collapsible"]'));
             let text = '';
@@ -314,7 +316,7 @@ async def get_last_agent_response(frame, prev_max_step: int) -> dict:
                     text = (clone.innerText || '').trim();
                 }
             }
-            return { userSent: true, ready: true, working, text };
+            return { userSent: true, ready: true, working, cancelled, text };
         }""",
         prev_max_step,
     )
@@ -460,15 +462,16 @@ async def _safe_edit_status(wait_msg, new_text: str, last_status: str) -> str:
     return last_status
 
 
-async def _run_prompt_job(update: Update, prompt: str, wait_msg):
+async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status: str):
     msg = update.effective_message
-    last_status = "Antigravity IDE'ye iletildi, cevap bekleniyor..."
+    last_status = initial_status
     try:
         async with get_prompt_lock():
             async with async_playwright() as p:
                 browser, page = await get_ide_page(p)
                 last_text = ""
                 finished = False
+                cancelled_in_ide = False
                 try:
                     frame, box = await find_chat_box(page)
                     if not box:
@@ -502,9 +505,15 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
                         raise RuntimeError("Mesaj sohbet kutusuna yazılamadı; Enter gönderilmedi.")
                     await page.keyboard.press("Enter")
                     logger.info("Mesaj gönderildi, yanıt bekleniyor...")
+                    last_status = await _safe_edit_status(
+                        wait_msg,
+                        "Antigravity IDE'ye iletildi, cevap bekleniyor...",
+                        last_status,
+                    )
 
                     await asyncio.sleep(0.8)
                     stable_count = 0
+                    idle_empty_steps = 0
                     approval_notified = False
                     start_ts = time.monotonic()
                     last_progress_ts = start_ts
@@ -536,6 +545,10 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
                             resp = await get_last_agent_response(frame, prev_max_step)
                             cancel_active = False
 
+                        if resp.get("cancelled") and not cancel_active:
+                            cancelled_in_ide = True
+                            break
+
                         if not resp["ready"] and not resp["userSent"] and not cancel_active and step >= 10:
                             raise RuntimeError(
                                 "Mesaj IDE sohbetine gönderilemedi (yeni yanıt başlamadı)."
@@ -559,6 +572,7 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
                         now = time.monotonic()
 
                         if resp["ready"] and not resp["working"] and not cancel_active and current:
+                            idle_empty_steps = 0
                             if current == last_text:
                                 stable_count += 1
                                 if stable_count >= 1:
@@ -571,6 +585,14 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
                             stable_count = 0
                             if current:
                                 last_text = current
+                                idle_empty_steps = 0
+                            elif not cancel_active and not resp["working"] and not approval_notified:
+                                idle_empty_steps += 1
+                                if idle_empty_steps >= 6:
+                                    cancelled_in_ide = True
+                                    break
+                            else:
+                                idle_empty_steps = 0
 
                         if (now - last_progress_ts) >= PROGRESS_INTERVAL:
                             elapsed_str = _format_duration(now - start_ts)
@@ -587,6 +609,14 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
                         await browser.close()
                     except Exception:
                         pass
+
+        if cancelled_in_ide:
+            await _safe_edit_status(
+                wait_msg,
+                "İşlem IDE'de iptal edildi veya yanıt dönmeden sonlandı.",
+                last_status,
+            )
+            return
 
         if not finished:
             await msg.reply_text(
@@ -608,6 +638,10 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg):
         await send_chunked(update, last_text)
     except asyncio.CancelledError:
         logger.info("Aktif prompt görevi iptal edildi.")
+        try:
+            await _safe_edit_status(wait_msg, "İşlem iptal edildi.", last_status)
+        except Exception:
+            pass
         raise
     except Exception as e:
         logger.exception("Mesaj işlenirken hata")
@@ -622,8 +656,13 @@ async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not prompt:
         return
 
-    wait_msg = await msg.reply_text("Antigravity IDE'ye iletildi, cevap bekleniyor...")
-    task = asyncio.create_task(_run_prompt_job(update, prompt, wait_msg))
+    initial_status = (
+        "Önceki işlem sürüyor, mesaj sıraya alındı..."
+        if get_prompt_lock().locked()
+        else "Antigravity IDE'ye iletiliyor..."
+    )
+    wait_msg = await msg.reply_text(initial_status)
+    task = asyncio.create_task(_run_prompt_job(update, prompt, wait_msg, initial_status))
     _active_tasks.add(task)
     task.add_done_callback(_active_tasks.discard)
 
@@ -661,25 +700,41 @@ async def cmd_iptal(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
     msg = update.effective_message
+
+    # Önce Python tarafında kilit tutan/sırada bekleyen görevleri iptal et
+    pending = [t for t in list(_active_tasks) if not t.done()]
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    ide_cancelled = False
     try:
         async with async_playwright() as p:
             browser, page = await get_ide_page(p)
             try:
                 frame, _ = await find_chat_box(page)
-                if not frame:
-                    await msg.reply_text("IDE sohbet paneli bulunamadı.")
-                    return
-                cancel_btn = frame.locator('[data-tooltip-id="input-send-button-cancel-tooltip"]')
-                if await cancel_btn.count() > 0 and await cancel_btn.first.is_visible():
-                    await cancel_btn.first.click()
-                    await msg.reply_text("IDE'deki aktif işlem durduruldu.")
-                else:
-                    await msg.reply_text("Şu an durdurulacak aktif bir işlem görünmüyor.")
+                if frame:
+                    cancel_btn = frame.locator('[data-tooltip-id="input-send-button-cancel-tooltip"]')
+                    if await cancel_btn.count() > 0 and await cancel_btn.first.is_visible():
+                        await cancel_btn.first.click()
+                        ide_cancelled = True
             finally:
                 await browser.close()
     except Exception as e:
         logger.exception("/iptal sırasında hata")
-        await msg.reply_text(f"İptal edilemedi: {e}")
+        if pending:
+            await msg.reply_text(f"Bekleyen görev kuyruğu temizlendi (IDE tarafında hata: {e}).")
+        else:
+            await msg.reply_text(f"İptal edilemedi: {e}")
+        return
+
+    if ide_cancelled:
+        await msg.reply_text("IDE'deki aktif işlem durduruldu.")
+    elif pending:
+        await msg.reply_text("Bekleyen görev kuyruğu temizlendi, yeni mesaj gönderebilirsin.")
+    else:
+        await msg.reply_text("Şu an durdurulacak aktif bir işlem görünmüyor.")
 
 
 async def list_or_switch_model(page, frame, choice_num: int | None = None) -> dict:
