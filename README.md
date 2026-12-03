@@ -149,7 +149,8 @@ function ag {
 | `/yardim` (`/start`) | Komut listesini gösterir ve mesajı sohbete sabitler |
 | `/durum` | Bağlı IDE penceresini ve sohbet kutusunu kontrol eder |
 | `/model` | Modelleri ve seviyeleri listeler, `/model <no>` ile değiştirir |
-| `/ekran` | IDE penceresinin o anki ekran görüntüsünü yollar |
+| `/ekran` | IDE penceresinin o anki ekran görüntüsünü yollar (arka planda veya simge durumunda olsa bile) |
+| `/asagi_kaydir` | IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (`/asagi_kaydir -1.5` ile yukarı) |
 | `/onayla` | Bekleyen `Accept` / `Run` / `Allow` butonuna tıklar |
 | `/reddet` | Bekleyen onayı reddeder |
 | `/sec <no> [metin]` | IDE soru kartında seçenek işaretler (`/sec 1`, `/sec 1,3`, `/sec 4 özel cevap`) |
@@ -178,6 +179,10 @@ function ag {
 ---
 
 ## Sürüm notları ve çözülen hatalar
+
+### v1.4.0
+- **Arka planda ve simge durumunda ekran görüntüsü (`/ekran`):** Antigravity IDE başka pencerenin arkasında veya görev çubuğuna küçültülmüş olsa bile doğrudan CDP `Page.captureScreenshot` (ve gerekirse odağı çalmadan geçici geri getirme) ile anlık ekran görüntüsü alınır.
+- **1.5 ekran kaydırma (`/asagi_kaydir`):** IDE sohbetini tek seferde 1.5 ekran aşağı kaydıran `/asagi_kaydir` komutu eklendi (isteğe bağlı katsayı destekler: `/asagi_kaydir 2`, `/asagi_kaydir -1.5`).
 
 ### v1.3.0
 - **PC sohbetleri de Telegram'a düşer:** Telegram'dan uzun süre mesaj atmasan bile bilgisayardan IDE'de başlattığın sohbetlerin yanıtları, onay butonları ve çoktan seçmeli soru kartları arka plan izleyicisiyle otomatik olarak Telegram'a iletilir.

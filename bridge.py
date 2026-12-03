@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import ctypes
 import logging
 import os
 import shutil
@@ -537,7 +539,8 @@ HELP_TEXT = (
     "/yardim - Bu yardım listesini gösterir ve sabitler\n"
     "/durum - Aktif IDE penceresini ve sohbet kutusunu kontrol eder\n"
     "/model - Tüm model ve seviye seçeneklerini (Low/Med/High/Extra High) listeler; /model <no> ile seçer\n"
-    "/ekran - IDE penceresinin anlık ekran görüntüsünü atar\n"
+    "/ekran - IDE penceresinin anlık ekran görüntüsünü atar (arka planda veya simge durumunda olsa bile)\n"
+    "/asagi_kaydir - IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (örn. /asagi_kaydir veya /asagi_kaydir -1.5)\n"
     "/onayla - IDE'de bekleyen Accept / Run onayını uygular\n"
     "/reddet - IDE'de bekleyen onayı reddeder (Reject)\n"
     "/sec <no> [metin] - IDE çoktan seçmeli soru sorduğunda seçenek işaretler (örn. /sec 1, /sec 1,3, /sec 4 özel cevap)\n"
@@ -593,6 +596,87 @@ async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"IDE bağlantı hatası (IDE 9222 portuyla açık mı?): {e}")
 
 
+def _find_ide_hwnd_windows(title_hint: str = "") -> int | None:
+    """Windows'ta Antigravity IDE penceresinin HWND tanıtıcısını bulur."""
+    if os.name != "nt":
+        return None
+    user32 = ctypes.windll.user32
+    found_hwnds: list[int] = []
+    hint_low = (title_hint or "").strip().lower()
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def _enum_cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        txt = buf.value.strip().lower()
+        if not txt:
+            return True
+        if (hint_low and hint_low in txt) or "antigravity ide" in txt:
+            found_hwnds.append(int(hwnd))
+            return False
+        return True
+
+    try:
+        user32.EnumWindows(_enum_cb, 0)
+    except Exception:
+        return None
+    return found_hwnds[0] if found_hwnds else None
+
+
+async def _capture_ide_screenshot_bytes(page) -> bytes:
+    """
+    Antigravity IDE arka planda (başka pencere altında) veya simge durumunda
+    küçültülmüş olsa bile doğrudan CDP üzerinden ekran görüntüsü alır.
+    """
+    hwnd = None
+    was_minimized = False
+    user32 = ctypes.windll.user32 if os.name == "nt" else None
+
+    if user32 is not None:
+        try:
+            title = await page.title()
+            hwnd = _find_ide_hwnd_windows(title)
+            if hwnd and user32.IsIconic(hwnd):
+                was_minimized = True
+                # SW_SHOWNOACTIVATE (4): odağı çalmadan pencereyi geçici olarak aç
+                user32.ShowWindow(hwnd, 4)
+                await asyncio.sleep(0.35)
+        except Exception:
+            hwnd = None
+            was_minimized = False
+
+    try:
+        client = await page.context.new_cdp_session(page)
+        try:
+            res = await asyncio.wait_for(
+                client.send("Page.captureScreenshot", {"format": "png", "fromSurface": True}),
+                timeout=8.0,
+            )
+            data = res.get("data")
+            if data:
+                return base64.b64decode(data)
+        except Exception as cdp_err:
+            logger.debug("CDP Page.captureScreenshot yedeğe düşüyor: %s", cdp_err)
+        finally:
+            try:
+                await client.detach()
+            except Exception:
+                pass
+        return await page.screenshot(type="png", animations="disabled", timeout=10000)
+    finally:
+        if was_minimized and hwnd and user32 is not None:
+            try:
+                # SW_SHOWMINNOACTIVE (7): tekrar simge durumuna indir
+                user32.ShowWindow(hwnd, 7)
+            except Exception:
+                pass
+
+
 async def cmd_ekran(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await check_auth(update):
         return
@@ -601,13 +685,80 @@ async def cmd_ekran(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with async_playwright() as p:
             browser, page = await get_ide_page(p)
             try:
-                png_bytes = await page.screenshot(type="png")
+                png_bytes = await _capture_ide_screenshot_bytes(page)
             finally:
                 await browser.close()
         await msg.reply_photo(photo=png_bytes, caption="Antigravity IDE anlık görüntü")
     except Exception as e:
         logger.exception("/ekran sırasında hata")
         await msg.reply_text(f"Ekran görüntüsü alınamadı: {e}")
+
+
+async def cmd_asagi_kaydir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """IDE sohbet panelini tek seferde 1.5 ekran (veya verilen katsayı kadar) aşağı kaydırır."""
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    multiplier = 1.5
+    if context.args:
+        raw = context.args[0].strip().replace(",", ".")
+        try:
+            multiplier = float(raw)
+        except ValueError:
+            await msg.reply_text("Geçersiz değer. Örnek: /asagi_kaydir veya /asagi_kaydir 1.5 veya /asagi_kaydir -1.5")
+            return
+
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                frame, _ = await find_chat_box(page)
+                if not frame:
+                    await msg.reply_text("IDE sohbet paneli bulunamadı.")
+                    return
+
+                res = await frame.evaluate(
+                    """(mult) => {
+                        const candidates = Array.from(document.querySelectorAll('*')).filter(el => {
+                            const st = window.getComputedStyle(el);
+                            const oy = st.overflowY;
+                            if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') return false;
+                            return el.scrollHeight > el.clientHeight + 20 && el.clientHeight > 80;
+                        });
+                        let target = candidates.find(el =>
+                            el.querySelector('[data-testid="agent-response"], [data-testid="user-message"]')
+                        );
+                        if (!target && candidates.length > 0) {
+                            candidates.sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
+                            target = candidates[0];
+                        }
+                        if (!target) {
+                            target = document.scrollingElement || document.documentElement;
+                        }
+                        const maxScroll = Math.max(0, target.scrollHeight - target.clientHeight);
+                        const before = target.scrollTop;
+                        const delta = Math.round(target.clientHeight * mult);
+                        target.scrollTop = Math.max(0, Math.min(maxScroll, before + delta));
+                        const after = target.scrollTop;
+                        const pctBefore = maxScroll > 0 ? Math.round((before / maxScroll) * 100) : 100;
+                        const pctAfter = maxScroll > 0 ? Math.round((after / maxScroll) * 100) : 100;
+                        return { before, after, maxScroll, delta, pctBefore, pctAfter };
+                    }""",
+                    multiplier,
+                )
+            finally:
+                await browser.close()
+
+        yon = "aşağı" if multiplier >= 0 else "yukarı"
+        durum_ek = " (en alta ulaşıldı)" if res["pctAfter"] >= 99 and multiplier > 0 else ""
+        await msg.reply_text(
+            f"Sohbet {abs(multiplier):g} ekran {yon} kaydırıldı "
+            f"(konum: %{res['pctBefore']} → %{res['pctAfter']}{durum_ek}).\n"
+            "Görmek için /ekran yazabilirsin."
+        )
+    except Exception as e:
+        logger.exception("/asagi_kaydir sırasında hata")
+        await msg.reply_text(f"Kaydırma yapılamadı: {e}")
 
 
 async def is_box_focused(box) -> bool:
@@ -1419,7 +1570,8 @@ async def post_init(application: Application):
             BotCommand("yardim", "Tüm komutları ve kısayolları göster"),
             BotCommand("durum", "IDE bağlantı ve sohbet durumunu kontrol et"),
             BotCommand("model", "Aktif modeli gör veya modeller arası geçiş yap"),
-            BotCommand("ekran", "IDE ekran görüntüsü gönder"),
+            BotCommand("ekran", "IDE ekran görüntüsü gönder (arka planda bile)"),
+            BotCommand("asagi_kaydir", "IDE sohbetini 1.5 ekran aşağı kaydır"),
             BotCommand("onayla", "IDE'de bekleyen Accept/Run onayını uygula"),
             BotCommand("reddet", "IDE'de bekleyen onayı reddet"),
             BotCommand("sec", "IDE soru kartında seçenek işaretle (/sec 1)"),
@@ -1990,6 +2142,7 @@ def main():
     app.add_handler(CommandHandler("durum", cmd_durum))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("ekran", cmd_ekran))
+    app.add_handler(CommandHandler("asagi_kaydir", cmd_asagi_kaydir))
     app.add_handler(CommandHandler("onayla", cmd_onayla))
     app.add_handler(CommandHandler("reddet", cmd_reddet))
     app.add_handler(CommandHandler("sec", cmd_sec))
