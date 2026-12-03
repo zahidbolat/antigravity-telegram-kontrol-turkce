@@ -540,7 +540,8 @@ HELP_TEXT = (
     "/durum - Aktif IDE penceresini ve sohbet kutusunu kontrol eder\n"
     "/model - Tüm model ve seviye seçeneklerini (Low/Med/High/Extra High) listeler; /model <no> ile seçer\n"
     "/ekran - IDE penceresinin anlık ekran görüntüsünü atar (arka planda veya simge durumunda olsa bile)\n"
-    "/asagi_kaydir - IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (örn. /asagi_kaydir veya /asagi_kaydir -1.5)\n"
+    "/asagi_kaydir - IDE sohbetini tek seferde 1.5 ekran aşağı kaydırır (isteğe bağlı: /asagi_kaydir 2)\n"
+    "/yukari_kaydir - IDE sohbetini tek seferde 1.5 ekran yukarı kaydırır (isteğe bağlı: /yukari_kaydir 2)\n"
     "/onayla - IDE'de bekleyen Accept / Run onayını uygular\n"
     "/reddet - IDE'de bekleyen onayı reddeder (Reject)\n"
     "/sec <no> [metin] - IDE çoktan seçmeli soru sorduğunda seçenek işaretler (örn. /sec 1, /sec 1,3, /sec 4 özel cevap)\n"
@@ -711,18 +712,18 @@ async def cmd_ekran(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text(f"Ekran görüntüsü alınamadı: {e}")
 
 
-async def cmd_asagi_kaydir(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """IDE sohbet panelini tek seferde 1.5 ekran (veya verilen katsayı kadar) aşağı kaydırır."""
+async def _scroll_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, default_direction: float):
+    """IDE sohbet panelini tek seferde verilen katsayı kadar aşağı (+) veya yukarı (-) kaydırır."""
     if not await check_auth(update):
         return
     msg = update.effective_message
-    multiplier = 1.5
+    multiplier = 1.5 * default_direction
     if context.args:
         raw = context.args[0].strip().replace(",", ".")
         try:
-            multiplier = float(raw)
+            multiplier = float(raw) * default_direction
         except ValueError:
-            await msg.reply_text("Geçersiz değer. Örnek: /asagi_kaydir veya /asagi_kaydir 1.5 veya /asagi_kaydir -1.5")
+            await msg.reply_text("Geçersiz değer. Örnek: /asagi_kaydir, /yukari_kaydir veya /yukari_kaydir 2")
             return
 
     try:
@@ -767,15 +768,27 @@ async def cmd_asagi_kaydir(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await browser.close()
 
         yon = "aşağı" if multiplier >= 0 else "yukarı"
-        durum_ek = " (en alta ulaşıldı)" if res["pctAfter"] >= 99 and multiplier > 0 else ""
+        durum_ek = ""
+        if res["pctAfter"] >= 99 and multiplier > 0:
+            durum_ek = " (en alta ulaşıldı)"
+        elif res["pctAfter"] <= 1 and multiplier < 0:
+            durum_ek = " (en üste ulaşıldı)"
         await msg.reply_text(
             f"Sohbet {abs(multiplier):g} ekran {yon} kaydırıldı "
             f"(konum: %{res['pctBefore']} → %{res['pctAfter']}{durum_ek}).\n"
             "Görmek için /ekran yazabilirsin."
         )
     except Exception as e:
-        logger.exception("/asagi_kaydir sırasında hata")
+        logger.exception("Kaydırma komutu sırasında hata")
         await msg.reply_text(f"Kaydırma yapılamadı: {e}")
+
+
+async def cmd_asagi_kaydir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _scroll_chat(update, context, 1.0)
+
+
+async def cmd_yukari_kaydir(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _scroll_chat(update, context, -1.0)
 
 
 async def is_box_focused(box) -> bool:
@@ -1589,6 +1602,7 @@ async def post_init(application: Application):
             BotCommand("model", "Aktif modeli gör veya modeller arası geçiş yap"),
             BotCommand("ekran", "IDE ekran görüntüsü gönder (arka planda bile)"),
             BotCommand("asagi_kaydir", "IDE sohbetini 1.5 ekran aşağı kaydır"),
+            BotCommand("yukari_kaydir", "IDE sohbetini 1.5 ekran yukarı kaydır"),
             BotCommand("onayla", "IDE'de bekleyen Accept/Run onayını uygula"),
             BotCommand("reddet", "IDE'de bekleyen onayı reddet"),
             BotCommand("sec", "IDE soru kartında seçenek işaretle (/sec 1)"),
@@ -2160,6 +2174,7 @@ def main():
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("ekran", cmd_ekran))
     app.add_handler(CommandHandler("asagi_kaydir", cmd_asagi_kaydir))
+    app.add_handler(CommandHandler("yukari_kaydir", cmd_yukari_kaydir))
     app.add_handler(CommandHandler("onayla", cmd_onayla))
     app.add_handler(CommandHandler("reddet", cmd_reddet))
     app.add_handler(CommandHandler("sec", cmd_sec))
