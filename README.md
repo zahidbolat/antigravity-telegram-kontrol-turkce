@@ -152,6 +152,9 @@ function ag {
 | `/ekran` | IDE penceresinin o anki ekran görüntüsünü yollar |
 | `/onayla` | Bekleyen `Accept` / `Run` / `Allow` butonuna tıklar |
 | `/reddet` | Bekleyen onayı reddeder |
+| `/sec <no> [metin]` | IDE soru kartında seçenek işaretler (`/sec 1`, `/sec 1,3`, `/sec 4 özel cevap`) |
+| `/atla` | IDE soru kartındaki `Skip` butonuna tıklar |
+| `/devam` | IDE soru kartındaki `Continue` / `Submit` butonuna tıklar |
 | `/iptal` | IDE'de o an devam eden ajan işlemini durdurur |
 | `/restart` | Köprüyü yeniden başlatır |
 | *Düz metin* | Doğrudan IDE sohbetine yazılır, yanıt Telegram'a döner |
@@ -175,6 +178,10 @@ function ag {
 ---
 
 ## Sürüm notları ve çözülen hatalar
+
+### v1.2.0
+- **Çoktan seçmeli IDE soruları Telegram'a geliyor:** Ajan `Waiting for user input` (tek veya çok sayfalı `1/2`, `2/2` soru kartı) açtığında soru ve numaralı seçenekler doğrudan Telegram'a bildirim olarak düşer.
+- **Uzaktan yanıtlama komutları:** `/sec <no>` (veya çoklu `/sec 1,3`, özel metin `/sec 4 ...`), `/atla` (`Skip`) ve `/devam` (`Continue`/`Submit`) komutları eklendi.
 
 ### v1.1.0
 - **İptal sonrası kilitlenme giderildi:** IDE tarafında işlem iptal edildiğinde (`User cancelled agent execution`) veya ajan boş dönüp durduğunda köprüdeki bekleme döngüsü artık hemen çıkıyor ve kilidi bırakıyor. Önceden ilk iptalden sonra sonraki mesajlar uzun süre kuyrukta bekliyordu.

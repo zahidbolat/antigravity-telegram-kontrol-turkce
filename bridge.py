@@ -153,6 +153,201 @@ async def click_approval_button(page, mode: str) -> str | None:
     return None
 
 
+async def _scan_question_prompt(page) -> dict | None:
+    """IDE sohbetinde çoktan seçmeli / 'Waiting for user input' kartı açık mı tarar."""
+    targets = list(page.frames) + [page]
+    for target in targets:
+        try:
+            res = await target.evaluate(
+                r"""() => {
+                    const isVisible = (el) => {
+                        if (!el) return false;
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 10 && r.height > 10;
+                    };
+
+                    document.querySelectorAll('[data-ag-q-opt],[data-ag-q-btn]').forEach(e => {
+                        e.removeAttribute('data-ag-q-opt');
+                        e.removeAttribute('data-ag-q-btn');
+                    });
+
+                    // "Waiting for user input" başlığını içeren en dar görünür kartı bul
+                    let headerEl = null;
+                    for (const el of document.querySelectorAll('div, span, p, h1, h2, h3, h4, h5, h6')) {
+                        if (!isVisible(el)) continue;
+                        const t = (el.innerText || '').trim();
+                        if (/^waiting for user input$/i.test(t)) {
+                            headerEl = el;
+                            break;
+                        }
+                    }
+                    if (!headerEl) return null;
+
+                    let card = headerEl.parentElement;
+                    while (card && card !== document.body) {
+                        const txt = (card.innerText || '');
+                        const r = card.getBoundingClientRect();
+                        const hasNumbered = /\n\s*1\s*\n/.test(txt) || /^\s*1\s*\n/m.test(txt);
+                        const hasBtns = Array.from(card.querySelectorAll('button, [role="button"]'))
+                            .some(b => /^(skip|continue|submit)$/i.test((b.innerText || '').trim()));
+                        if (r.height > 110 && r.width > 180 && (hasNumbered || hasBtns)) break;
+                        card = card.parentElement;
+                    }
+                    if (!card || card === document.body) return null;
+
+                    const cardText = (card.innerText || '').trim();
+                    const pageMatch = cardText.match(/\b(\d+\s*\/\s*\d+)\b/);
+                    const pageInfo = pageMatch ? pageMatch[1].replace(/\s+/g, '') : '';
+
+                    // Skip / Continue / Submit butonlarını etiketle
+                    const buttons = [];
+                    for (const b of card.querySelectorAll('button, [role="button"]')) {
+                        if (!isVisible(b)) continue;
+                        const bt = (b.innerText || '').trim();
+                        const low = bt.toLowerCase().replace(/\s*↵$/, '').trim();
+                        if (['skip', 'continue', 'submit'].includes(low)) {
+                            const disabled = !!(b.disabled || b.getAttribute('aria-disabled') === 'true');
+                            b.setAttribute('data-ag-q-btn', low);
+                            buttons.push({ name: low, label: bt, disabled });
+                        }
+                    }
+
+                    // Numaralı seçenek satırlarını bul (en dar kapsayıcıyı al)
+                    const candByNum = new Map();
+                    const allEls = Array.from(card.querySelectorAll('button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], [tabindex], li, label, div'));
+                    for (const el of allEls) {
+                        if (!isVisible(el)) continue;
+                        const txt = (el.innerText || '').trim();
+                        const m = txt.match(/^(\d{1,2})\s*\n+([\s\S]+)$/);
+                        if (!m) continue;
+                        const num = parseInt(m[1], 10);
+                        if (num < 1 || num > 20) continue;
+                        let body = m[2].trim();
+                        // Kartın tamamını veya altındaki başka numaraları kapsıyorsa atla
+                        if (/\n\s*\d{1,2}\s*\n/.test(body)) continue;
+                        // Alt düğmede aynı numaralı daha dar bir eleman varsa bunu atla
+                        const hasTighter = Array.from(el.querySelectorAll('*')).some(ch => {
+                            if (!isVisible(ch)) return false;
+                            const ct = (ch.innerText || '').trim();
+                            return ct === txt && ch.getBoundingClientRect().height <= el.getBoundingClientRect().height;
+                        });
+                        if (hasTighter) continue;
+                        const prev = candByNum.get(num);
+                        if (!prev || el.getBoundingClientRect().height < prev.rect.height) {
+                            const hasInput = !!el.querySelector('input, textarea, [contenteditable="true"]');
+                            candByNum.set(num, { el, num, text: body, hasInput, rect: el.getBoundingClientRect() });
+                        }
+                    }
+
+                    const options = Array.from(candByNum.values())
+                        .sort((a, b) => a.num - b.num)
+                        .map(o => {
+                            o.el.setAttribute('data-ag-q-opt', String(o.num));
+                            return { num: o.num, text: o.text.replace(/\s+/g, ' ').trim(), hasInput: o.hasInput };
+                        });
+
+                    if (options.length === 0 && buttons.length === 0) return null;
+
+                    // Soru metnini ayıkla
+                    let qLines = cardText.split('\n').map(s => s.trim()).filter(Boolean);
+                    const firstOptText = options.length > 0 ? options[0].text.slice(0, 30) : '';
+                    const cleaned = [];
+                    for (const line of qLines) {
+                        if (/^waiting for user input$/i.test(line)) continue;
+                        if (/^asking \d+ questions?$/i.test(line)) continue;
+                        if (/^\d+\s*\/\s*\d+$/.test(line)) continue;
+                        if (/^[←→v×x]$/i.test(line)) continue;
+                        if (/^(skip|continue|submit)(\s*↵)?$/i.test(line)) continue;
+                        if (options.some(o => line === String(o.num) || (firstOptText && line.startsWith(firstOptText.slice(0, 20))))) break;
+                        cleaned.push(line);
+                    }
+                    const question = cleaned.join(' ').trim();
+                    const sig = `${pageInfo}|${question.slice(0, 60)}|${options.map(o => o.num).join(',')}`;
+                    return { signature: sig, page: pageInfo, question, options, buttons };
+                }"""
+            )
+            if res:
+                return res
+        except Exception:
+            continue
+    return None
+
+
+async def _answer_question_prompt(page, action: str, nums: list[int] | None = None, custom_text: str = "") -> str:
+    """IDE'deki soru kartında seçenek işaretler, özel metin yazar veya Skip/Continue tıklar."""
+    q_info = await _scan_question_prompt(page)
+    if not q_info:
+        raise RuntimeError("Şu an IDE'de bekleyen çoktan seçmeli soru kartı bulunamadı.")
+
+    targets = list(page.frames) + [page]
+    target_frame = None
+    for t in targets:
+        try:
+            if await t.locator('[data-ag-q-opt], [data-ag-q-btn]').count() > 0:
+                target_frame = t
+                break
+        except Exception:
+            continue
+
+    if target_frame is None:
+        raise RuntimeError("Soru kartı etkileşim alanı bulunamadı.")
+
+    if action == "skip":
+        btn = target_frame.locator('[data-ag-q-btn="skip"]')
+        if await btn.count() == 0:
+            raise RuntimeError("Kartta 'Skip' butonu bulunamadı.")
+        await btn.first.click()
+        return "Soru atlandı (Skip)."
+
+    if action == "continue":
+        for name in ("continue", "submit"):
+            btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
+            if await btn.count() > 0:
+                await btn.first.click()
+                return f"Devam edildi ({name.capitalize()})."
+        raise RuntimeError("Kartta 'Continue' veya 'Submit' butonu bulunamadı.")
+
+    if not nums:
+        raise RuntimeError("En az bir seçenek numarası belirtmelisin (örn. /sec 1).")
+
+    valid_nums = {o["num"] for o in q_info["options"]}
+    invalid = [n for n in nums if n not in valid_nums]
+    if invalid:
+        raise RuntimeError(f"Geçersiz seçenek numarası: {invalid}. Mevcut seçenekler: {sorted(valid_nums)}")
+
+    chosen_labels = []
+    for n in nums:
+        opt_loc = target_frame.locator(f'[data-ag-q-opt="{n}"]')
+        if await opt_loc.count() == 0:
+            raise RuntimeError(f"{n}. seçenek IDE'de bulunamadı.")
+        await opt_loc.first.click()
+        await asyncio.sleep(0.2)
+        if custom_text and n == nums[-1]:
+            inp = opt_loc.first.locator('input, textarea, [contenteditable="true"]')
+            if await inp.count() == 0:
+                # Bazı kartlarda input seçildikten sonra kardeş/alt öğede açılır
+                inp = target_frame.locator('input[type="text"], textarea, [contenteditable="true"]').last
+            if await inp.count() > 0 and await inp.first.is_visible():
+                await inp.first.click()
+                await inp.first.fill(custom_text)
+                await asyncio.sleep(0.2)
+        chosen_labels.append(str(n))
+
+    await asyncio.sleep(0.35)
+    # Çoklu seçim veya çoklu soruda Continue/Submit aktifse otomatik ilerle
+    for name in ("continue", "submit"):
+        btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
+        if await btn.count() > 0 and await btn.first.is_visible():
+            disabled = await btn.first.get_attribute("aria-disabled") == "true" or await btn.first.is_disabled()
+            if not disabled:
+                await btn.first.click()
+                return f"Seçildi ({', '.join(chosen_labels)}) ve '{name.capitalize()}' tıklandı."
+
+    return f"Seçildi: {', '.join(chosen_labels)}"
+
+
 async def check_auth(update: Update) -> bool:
     user = update.effective_user
     msg = update.effective_message
@@ -342,6 +537,9 @@ HELP_TEXT = (
     "/ekran - IDE penceresinin anlık ekran görüntüsünü atar\n"
     "/onayla - IDE'de bekleyen Accept / Run onayını uygular\n"
     "/reddet - IDE'de bekleyen onayı reddeder (Reject)\n"
+    "/sec <no> [metin] - IDE çoktan seçmeli soru sorduğunda seçenek işaretler (örn. /sec 1, /sec 1,3, /sec 4 özel cevap)\n"
+    "/atla - IDE soru kartındaki Skip butonuna tıklar\n"
+    "/devam - IDE soru kartındaki Continue / Submit butonuna tıklar\n"
     "/iptal - IDE'de şu an devam eden işlemi durdurur\n"
     "/restart - Köprüyü yeniden başlatır ve hazır olunca bildirir\n\n"
     "Bilgisayar (PowerShell) Kısayolları:\n"
@@ -515,6 +713,8 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                     stable_count = 0
                     idle_empty_steps = 0
                     approval_notified = False
+                    question_notified = False
+                    last_question_sig = ""
                     start_ts = time.monotonic()
                     last_progress_ts = start_ts
                     step = 0
@@ -568,6 +768,26 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                             else:
                                 approval_notified = False
 
+                            q_info = await _scan_question_prompt(page)
+                            if q_info:
+                                question_notified = True
+                                if q_info["signature"] != last_question_sig:
+                                    last_question_sig = q_info["signature"]
+                                    baslik = f"IDE soru soruyor ({q_info['page']}):" if q_info["page"] else "IDE soru soruyor:"
+                                    secenek_metni = "\n".join(
+                                        f"{o['num']}. {o['text']}" for o in q_info["options"]
+                                    )
+                                    await msg.reply_text(
+                                        f"{baslik}\n{q_info['question']}\n\n"
+                                        f"{secenek_metni}\n\n"
+                                        "Seçmek için: /sec 1 (çoklu: /sec 1,2)\n"
+                                        "Özel metin için: /sec 4 <yazın>\n"
+                                        "Atlamak için: /atla | Devam: /devam"
+                                    )
+                            else:
+                                question_notified = False
+                                last_question_sig = ""
+
                         current = resp["text"].strip()
                         now = time.monotonic()
 
@@ -586,7 +806,7 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
                             if current:
                                 last_text = current
                                 idle_empty_steps = 0
-                            elif not cancel_active and not resp["working"] and not approval_notified:
+                            elif not cancel_active and not resp["working"] and not approval_notified and not question_notified:
                                 idle_empty_steps += 1
                                 if idle_empty_steps >= 6:
                                     cancelled_in_ide = True
@@ -596,7 +816,9 @@ async def _run_prompt_job(update: Update, prompt: str, wait_msg, initial_status:
 
                         if (now - last_progress_ts) >= PROGRESS_INTERVAL:
                             elapsed_str = _format_duration(now - start_ts)
-                            if approval_notified:
+                            if question_notified:
+                                status_text = f"Soru yanıtı bekleniyor ({elapsed_str})... /sec <no> veya /atla"
+                            elif approval_notified:
                                 status_text = f"Onay bekleniyor ({elapsed_str})... /onayla veya /reddet"
                             elif current:
                                 status_text = f"Yanıt yazılıyor ({elapsed_str} | {len(current)} karakter)..."
@@ -694,6 +916,70 @@ async def cmd_onayla(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cmd_reddet(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _handle_approval_command(update, "reject")
+
+
+async def cmd_sec(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    args = context.args or []
+    if not args:
+        await msg.reply_text("Kullanım: /sec <numara> (örn. /sec 1, /sec 1,3 veya /sec 4 özel cevabım)")
+        return
+
+    raw_nums = args[0].strip()
+    parts = [p.strip() for p in raw_nums.split(",") if p.strip()]
+    if not parts or not all(p.isdigit() for p in parts):
+        await msg.reply_text("İlk argüman seçenek numarası olmalı. Örnek: /sec 2 veya /sec 1,3")
+        return
+
+    nums = [int(p) for p in parts]
+    custom_text = " ".join(args[1:]).strip() if len(args) > 1 else ""
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                res_msg = await _answer_question_prompt(page, "select", nums=nums, custom_text=custom_text)
+            finally:
+                await browser.close()
+        await msg.reply_text(res_msg)
+    except Exception as e:
+        logger.exception("/sec sırasında hata")
+        await msg.reply_text(f"Seçim yapılamadı: {e}")
+
+
+async def cmd_atla(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                res_msg = await _answer_question_prompt(page, "skip")
+            finally:
+                await browser.close()
+        await msg.reply_text(res_msg)
+    except Exception as e:
+        logger.exception("/atla sırasında hata")
+        await msg.reply_text(f"Atlanamadı: {e}")
+
+
+async def cmd_devam(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                res_msg = await _answer_question_prompt(page, "continue")
+            finally:
+                await browser.close()
+        await msg.reply_text(res_msg)
+    except Exception as e:
+        logger.exception("/devam sırasında hata")
+        await msg.reply_text(f"Devam edilemedi: {e}")
 
 
 async def cmd_iptal(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -970,6 +1256,9 @@ async def post_init(application: Application):
             BotCommand("ekran", "IDE ekran görüntüsü gönder"),
             BotCommand("onayla", "IDE'de bekleyen Accept/Run onayını uygula"),
             BotCommand("reddet", "IDE'de bekleyen onayı reddet"),
+            BotCommand("sec", "IDE soru kartında seçenek işaretle (/sec 1)"),
+            BotCommand("atla", "IDE soru kartını atla (Skip)"),
+            BotCommand("devam", "IDE soru kartında devam et (Continue)"),
             BotCommand("iptal", "IDE'deki aktif yanıtı durdur"),
             BotCommand("restart", "Köprüyü kapatıp yeniden başlat"),
         ]
@@ -1155,6 +1444,201 @@ def _find_antigravity_exe(preferred: str | None = None) -> str | None:
     return None
 
 
+async def _scan_question_prompt(page) -> dict | None:
+    """IDE sohbetinde çoktan seçmeli / 'Waiting for user input' kartı açık mı tarar."""
+    targets = list(page.frames) + [page]
+    for target in targets:
+        try:
+            res = await target.evaluate(
+                r"""() => {
+                    const isVisible = (el) => {
+                        if (!el) return false;
+                        const st = window.getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 10 && r.height > 10;
+                    };
+
+                    document.querySelectorAll('[data-ag-q-opt],[data-ag-q-btn]').forEach(e => {
+                        e.removeAttribute('data-ag-q-opt');
+                        e.removeAttribute('data-ag-q-btn');
+                    });
+
+                    // "Waiting for user input" başlığını içeren en dar görünür kartı bul
+                    let headerEl = null;
+                    for (const el of document.querySelectorAll('div, span, p, h1, h2, h3, h4, h5, h6')) {
+                        if (!isVisible(el)) continue;
+                        const t = (el.innerText || '').trim();
+                        if (/^waiting for user input$/i.test(t)) {
+                            headerEl = el;
+                            break;
+                        }
+                    }
+                    if (!headerEl) return null;
+
+                    let card = headerEl.parentElement;
+                    while (card && card !== document.body) {
+                        const txt = (card.innerText || '');
+                        const r = card.getBoundingClientRect();
+                        const hasNumbered = /\n\s*1\s*\n/.test(txt) || /^\s*1\s*\n/m.test(txt);
+                        const hasBtns = Array.from(card.querySelectorAll('button, [role="button"]'))
+                            .some(b => /^(skip|continue|submit)$/i.test((b.innerText || '').trim()));
+                        if (r.height > 110 && r.width > 180 && (hasNumbered || hasBtns)) break;
+                        card = card.parentElement;
+                    }
+                    if (!card || card === document.body) return null;
+
+                    const cardText = (card.innerText || '').trim();
+                    const pageMatch = cardText.match(/\b(\d+\s*\/\s*\d+)\b/);
+                    const pageInfo = pageMatch ? pageMatch[1].replace(/\s+/g, '') : '';
+
+                    // Skip / Continue / Submit butonlarını etiketle
+                    const buttons = [];
+                    for (const b of card.querySelectorAll('button, [role="button"]')) {
+                        if (!isVisible(b)) continue;
+                        const bt = (b.innerText || '').trim();
+                        const low = bt.toLowerCase().replace(/\s*↵$/, '').trim();
+                        if (['skip', 'continue', 'submit'].includes(low)) {
+                            const disabled = !!(b.disabled || b.getAttribute('aria-disabled') === 'true');
+                            b.setAttribute('data-ag-q-btn', low);
+                            buttons.push({ name: low, label: bt, disabled });
+                        }
+                    }
+
+                    // Numaralı seçenek satırlarını bul (en dar kapsayıcıyı al)
+                    const candByNum = new Map();
+                    const allEls = Array.from(card.querySelectorAll('button, [role="button"], [role="option"], [role="radio"], [role="checkbox"], [tabindex], li, label, div'));
+                    for (const el of allEls) {
+                        if (!isVisible(el)) continue;
+                        const txt = (el.innerText || '').trim();
+                        const m = txt.match(/^(\d{1,2})\s*\n+([\s\S]+)$/);
+                        if (!m) continue;
+                        const num = parseInt(m[1], 10);
+                        if (num < 1 || num > 20) continue;
+                        let body = m[2].trim();
+                        // Kartın tamamını veya altındaki başka numaraları kapsıyorsa atla
+                        if (/\n\s*\d{1,2}\s*\n/.test(body)) continue;
+                        // Alt düğmede aynı numaralı daha dar bir eleman varsa bunu atla
+                        const hasTighter = Array.from(el.querySelectorAll('*')).some(ch => {
+                            if (!isVisible(ch)) return false;
+                            const ct = (ch.innerText || '').trim();
+                            return ct === txt && ch.getBoundingClientRect().height <= el.getBoundingClientRect().height;
+                        });
+                        if (hasTighter) continue;
+                        const prev = candByNum.get(num);
+                        if (!prev || el.getBoundingClientRect().height < prev.rect.height) {
+                            const hasInput = !!el.querySelector('input, textarea, [contenteditable="true"]');
+                            candByNum.set(num, { el, num, text: body, hasInput, rect: el.getBoundingClientRect() });
+                        }
+                    }
+
+                    const options = Array.from(candByNum.values())
+                        .sort((a, b) => a.num - b.num)
+                        .map(o => {
+                            o.el.setAttribute('data-ag-q-opt', String(o.num));
+                            return { num: o.num, text: o.text.replace(/\s+/g, ' ').trim(), hasInput: o.hasInput };
+                        });
+
+                    if (options.length === 0 && buttons.length === 0) return null;
+
+                    // Soru metnini ayıkla
+                    let qLines = cardText.split('\n').map(s => s.trim()).filter(Boolean);
+                    const firstOptText = options.length > 0 ? options[0].text.slice(0, 30) : '';
+                    const cleaned = [];
+                    for (const line of qLines) {
+                        if (/^waiting for user input$/i.test(line)) continue;
+                        if (/^asking \d+ questions?$/i.test(line)) continue;
+                        if (/^\d+\s*\/\s*\d+$/.test(line)) continue;
+                        if (/^[←→v×x]$/i.test(line)) continue;
+                        if (/^(skip|continue|submit)(\s*↵)?$/i.test(line)) continue;
+                        if (options.some(o => line === String(o.num) || (firstOptText && line.startsWith(firstOptText.slice(0, 20))))) break;
+                        cleaned.push(line);
+                    }
+                    const question = cleaned.join(' ').trim();
+                    const sig = `${pageInfo}|${question.slice(0, 60)}|${options.map(o => o.num).join(',')}`;
+                    return { signature: sig, page: pageInfo, question, options, buttons };
+                }"""
+            )
+            if res:
+                return res
+        except Exception:
+            continue
+    return None
+
+
+async def _answer_question_prompt(page, action: str, nums: list[int] | None = None, custom_text: str = "") -> str:
+    """IDE'deki soru kartında seçenek işaretler, özel metin yazar veya Skip/Continue tıklar."""
+    q_info = await _scan_question_prompt(page)
+    if not q_info:
+        raise RuntimeError("Şu an IDE'de bekleyen çoktan seçmeli soru kartı bulunamadı.")
+
+    targets = list(page.frames) + [page]
+    target_frame = None
+    for t in targets:
+        try:
+            if await t.locator('[data-ag-q-opt], [data-ag-q-btn]').count() > 0:
+                target_frame = t
+                break
+        except Exception:
+            continue
+
+    if target_frame is None:
+        raise RuntimeError("Soru kartı etkileşim alanı bulunamadı.")
+
+    if action == "skip":
+        btn = target_frame.locator('[data-ag-q-btn="skip"]')
+        if await btn.count() == 0:
+            raise RuntimeError("Kartta 'Skip' butonu bulunamadı.")
+        await btn.first.click()
+        return "Soru atlandı (Skip)."
+
+    if action == "continue":
+        for name in ("continue", "submit"):
+            btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
+            if await btn.count() > 0:
+                await btn.first.click()
+                return f"Devam edildi ({name.capitalize()})."
+        raise RuntimeError("Kartta 'Continue' veya 'Submit' butonu bulunamadı.")
+
+    if not nums:
+        raise RuntimeError("En az bir seçenek numarası belirtmelisin (örn. /sec 1).")
+
+    valid_nums = {o["num"] for o in q_info["options"]}
+    invalid = [n for n in nums if n not in valid_nums]
+    if invalid:
+        raise RuntimeError(f"Geçersiz seçenek numarası: {invalid}. Mevcut seçenekler: {sorted(valid_nums)}")
+
+    chosen_labels = []
+    for n in nums:
+        opt_loc = target_frame.locator(f'[data-ag-q-opt="{n}"]')
+        if await opt_loc.count() == 0:
+            raise RuntimeError(f"{n}. seçenek IDE'de bulunamadı.")
+        await opt_loc.first.click()
+        await asyncio.sleep(0.2)
+        if custom_text and n == nums[-1]:
+            inp = opt_loc.first.locator('input, textarea, [contenteditable="true"]')
+            if await inp.count() == 0:
+                # Bazı kartlarda input seçildikten sonra kardeş/alt öğede açılır
+                inp = target_frame.locator('input[type="text"], textarea, [contenteditable="true"]').last
+            if await inp.count() > 0 and await inp.first.is_visible():
+                await inp.first.click()
+                await inp.first.fill(custom_text)
+                await asyncio.sleep(0.2)
+        chosen_labels.append(str(n))
+
+    await asyncio.sleep(0.35)
+    # Çoklu seçim veya çoklu soruda Continue/Submit aktifse otomatik ilerle
+    for name in ("continue", "submit"):
+        btn = target_frame.locator(f'[data-ag-q-btn="{name}"]')
+        if await btn.count() > 0 and await btn.first.is_visible():
+            disabled = await btn.first.get_attribute("aria-disabled") == "true" or await btn.first.is_disabled()
+            if not disabled:
+                await btn.first.click()
+                return f"Seçildi ({', '.join(chosen_labels)}) ve '{name.capitalize()}' tıklandı."
+
+    return f"Seçildi: {', '.join(chosen_labels)}"
+
+
 def _launch_antigravity(exe_path: str, port: int) -> None:
     args = [exe_path, f"--remote-debugging-port={port}"]
     if os.name == "nt":
@@ -1333,6 +1817,9 @@ def main():
     app.add_handler(CommandHandler("ekran", cmd_ekran))
     app.add_handler(CommandHandler("onayla", cmd_onayla))
     app.add_handler(CommandHandler("reddet", cmd_reddet))
+    app.add_handler(CommandHandler("sec", cmd_sec))
+    app.add_handler(CommandHandler("atla", cmd_atla))
+    app.add_handler(CommandHandler("devam", cmd_devam))
     app.add_handler(CommandHandler("iptal", cmd_iptal))
     app.add_handler(CommandHandler("restart", cmd_restart))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt))
