@@ -1,0 +1,1292 @@
+import asyncio
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from playwright.async_api import async_playwright
+from telegram import BotCommand, Update
+from telegram.error import BadRequest, RetryAfter
+from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.request import HTTPXRequest
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env_file(env_path: str) -> None:
+    """Klasördeki .env dosyasını ekstra paket gerektirmeden ortam değişkenlerine yükler."""
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+load_env_file(os.path.join(BASE_DIR, ".env"))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("ag_bridge")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+_raw_user_id = os.environ.get("ALLOWED_USER_ID", "").strip()
+ALLOWED_USER_ID = int(_raw_user_id) if _raw_user_id.isdigit() else None
+CDP_URL = os.environ.get("ANTIGRAVITY_CDP_URL", "http://127.0.0.1:9222").strip()
+
+_exit_code = 0
+RESTART_MARKER = os.path.join(BASE_DIR, ".restarted")
+# Uzun süren ajan görevleri için maksimum bekleme süresi (30 dakika)
+MAX_WAIT_SECONDS = 1800
+POLL_INTERVAL = 1.5
+PROGRESS_INTERVAL = 15.0
+_prompt_lock: asyncio.Lock | None = None
+_active_tasks: set[asyncio.Task] = set()
+
+
+def get_prompt_lock() -> asyncio.Lock:
+    global _prompt_lock
+    if _prompt_lock is None:
+        _prompt_lock = asyncio.Lock()
+    return _prompt_lock
+
+
+APPROVE_PRIORITY = [
+    "accept all",
+    "accept changes",
+    "accept",
+    "keep all",
+    "keep",
+    "always allow",
+    "allow once",
+    "allow",
+    "run command",
+    "run",
+]
+REJECT_PRIORITY = [
+    "reject all",
+    "reject",
+    "decline",
+    "deny",
+    "don't allow",
+]
+
+
+async def _scan_approval_buttons(page) -> dict:
+    targets = list(page.frames) + [page]
+    found = {"approve": [], "reject": []}
+    for target in targets:
+        try:
+            res = await target.evaluate(
+                """([approveList, rejectList]) => {
+                    const approveSet = new Set(approveList);
+                    const rejectSet = new Set(rejectList);
+                    const norm = (s) => (s || '').trim().toLowerCase().replace(/\\s*\\([^)]*\\)$/, '').trim();
+                    const out = { approve: [], reject: [] };
+                    for (const el of document.querySelectorAll('button, [role="button"]')) {
+                        if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"]')) continue;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                        const rect = el.getBoundingClientRect();
+                        if (rect.width < 10 || rect.height < 10) continue;
+                        const rawTxt = (el.innerText || '').trim();
+                        const txt = norm(rawTxt);
+                        const aria = norm(el.getAttribute('aria-label'));
+                        if (approveSet.has(txt) || approveSet.has(aria)) {
+                            out.approve.push(rawTxt || el.getAttribute('aria-label') || txt);
+                        } else if (rejectSet.has(txt) || rejectSet.has(aria)) {
+                            out.reject.push(rawTxt || el.getAttribute('aria-label') || txt);
+                        }
+                    }
+                    return out;
+                }""",
+                [APPROVE_PRIORITY, REJECT_PRIORITY],
+            )
+            found["approve"].extend(res.get("approve", []))
+            found["reject"].extend(res.get("reject", []))
+        except Exception:
+            continue
+    return found
+
+
+async def click_approval_button(page, mode: str) -> str | None:
+    priority = APPROVE_PRIORITY if mode == "approve" else REJECT_PRIORITY
+    targets = list(page.frames) + [page]
+    for label in priority:
+        for target in targets:
+            try:
+                clicked = await target.evaluate(
+                    """(wanted) => {
+                        const norm = (s) => (s || '').trim().toLowerCase().replace(/\\s*\\([^)]*\\)$/, '').trim();
+                        for (const el of document.querySelectorAll('button, [role="button"]')) {
+                            if (el.closest('[data-markdown-root], [data-testid="worked-for-collapsible"], [data-testid="user-message"], [role="navigation"]')) continue;
+                            if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+                            const rect = el.getBoundingClientRect();
+                            if (rect.width < 10 || rect.height < 10) continue;
+                            const rawTxt = (el.innerText || '').trim();
+                            const txt = norm(rawTxt);
+                            const aria = norm(el.getAttribute('aria-label'));
+                            if (txt === wanted || aria === wanted) {
+                                el.click();
+                                return rawTxt || el.getAttribute('aria-label') || wanted;
+                            }
+                        }
+                        return null;
+                    }""",
+                    label,
+                )
+                if clicked:
+                    return clicked
+            except Exception:
+                continue
+    return None
+
+
+async def check_auth(update: Update) -> bool:
+    user = update.effective_user
+    msg = update.effective_message
+    text = msg.text if msg and msg.text else ""
+    uid = user.id if user else None
+    logger.info("[TELEGRAM] ID=%s | Mesaj=%s", uid, text)
+    if ALLOWED_USER_ID is None or uid != ALLOWED_USER_ID:
+        if msg:
+            await msg.reply_text(f"Yetkisiz kullanıcı. Senin Telegram ID'n: {uid}")
+        return False
+    return True
+
+
+async def get_ide_page(p):
+    browser = await p.chromium.connect_over_cdp(CDP_URL)
+    workbenches = []
+    fallback = None
+    for ctx in browser.contexts:
+        for page in ctx.pages:
+            url = page.url or ""
+            if url.startswith("devtools://"):
+                continue
+            if "workbench.html" in url or url.startswith("vscode-file://"):
+                workbenches.append(page)
+            elif fallback is None:
+                fallback = page
+    for page in workbenches:
+        _, box = await find_chat_box(page)
+        if box is not None:
+            return browser, page
+    if workbenches:
+        return browser, workbenches[0]
+    if fallback is not None:
+        return browser, fallback
+    await browser.close()
+    raise RuntimeError("Açık Antigravity IDE penceresi bulunamadı.")
+
+
+async def find_chat_box(page):
+    targets = [page] + list(page.frames)
+    selectors = [
+        '[contenteditable="true"][aria-label*="Message input" i]',
+        'textarea[placeholder*="Ask" i]',
+        '[contenteditable="true"][data-placeholder*="Ask" i]',
+        '[contenteditable="true"][aria-label*="Ask" i]',
+        # Genel yedek: sadece contenteditable. 'textarea' KASITLI olarak yok;
+        # Monaco kod editörü ve terminal gizli textarea kullanır, onları seçmek
+        # Ctrl+A + Backspace ile açık dosyanın silinmesine yol açıyordu.
+        '[contenteditable="true"]',
+    ]
+    best_frame, best_el, best_score = None, None, -1
+    for frame in targets:
+        for idx, sel in enumerate(selectors):
+            try:
+                loc = frame.locator(sel)
+                count = await loc.count()
+                for i in range(count):
+                    el = loc.nth(i)
+                    if not await el.is_visible():
+                        continue
+                    # Kod editörü / terminal / arama kutusu içindeki alanları asla seçme
+                    in_editor = await el.evaluate(
+                        "el => !!el.closest('.monaco-editor, .xterm, .terminal, .editor-instance, .monaco-inputbox')"
+                    )
+                    if in_editor:
+                        continue
+                    box = await el.bounding_box()
+                    if not box or box["width"] < 120 or box["height"] < 18:
+                        continue
+                    score = (1000 if idx < 4 else 0) + box["x"] + box["y"]
+                    if score > best_score:
+                        best_score = score
+                        best_frame = frame
+                        best_el = el
+            except Exception:
+                continue
+    return best_frame, best_el
+
+
+async def get_sidebar_text(frame, el) -> str:
+    if frame is not None and frame != frame.page.main_frame:
+        return await frame.evaluate(
+            """() => {
+                const resps = Array.from(document.querySelectorAll('[data-testid="agent-response"]'));
+                for (let i = resps.length - 1; i >= 0; i--) {
+                    const prose = Array.from(resps[i].querySelectorAll('[data-markdown-root]'))
+                        .filter(n => !n.closest('[data-testid="worked-for-collapsible"]'))
+                        .map(n => (n.innerText || '').trim())
+                        .filter(Boolean);
+                    if (prose.length > 0) return prose.join('\\n\\n');
+                }
+                return (document.body ? document.body.innerText : '') || '';
+            }"""
+        )
+    return await el.evaluate(
+        """(node) => {
+            let cur = node;
+            while (cur && cur.parentElement) {
+                const rect = cur.parentElement.getBoundingClientRect();
+                if (rect.width > window.innerWidth * 0.65) break;
+                cur = cur.parentElement;
+            }
+            return cur ? cur.innerText : document.body.innerText;
+        }"""
+    )
+
+
+async def mark_existing_turns(frame) -> int:
+    return await frame.evaluate(
+        """() => {
+            document.querySelectorAll('[data-ag-old]').forEach(e => e.removeAttribute('data-ag-old'));
+            document.querySelectorAll('[data-testid="user-message"], [data-testid="agent-response"]')
+                .forEach(e => e.setAttribute('data-ag-old', '1'));
+            let maxStep = -1;
+            document.querySelectorAll('[data-step-index]').forEach(e => {
+                const n = parseInt(e.getAttribute('data-step-index'), 10);
+                if (!isNaN(n) && n > maxStep) maxStep = n;
+            });
+            return maxStep;
+        }"""
+    )
+
+
+async def get_last_agent_response(frame, prev_max_step: int) -> dict:
+    return await frame.evaluate(
+        """(prevMaxStep) => {
+            const newUser = document.querySelector('[data-testid="user-message"]:not([data-ag-old])');
+            const newResps = Array.from(document.querySelectorAll('[data-testid="agent-response"]:not([data-ag-old])'));
+            let last = newResps.length > 0 ? newResps[newResps.length - 1] : null;
+            if (!last) {
+                const allResps = Array.from(document.querySelectorAll('[data-testid="agent-response"]'));
+                const candidate = allResps[allResps.length - 1];
+                if (candidate) {
+                    const hasNewStep = Array.from(candidate.querySelectorAll('[data-step-index]')).some(e => {
+                        const n = parseInt(e.getAttribute('data-step-index'), 10);
+                        return !isNaN(n) && n > prevMaxStep;
+                    });
+                    if (hasNewStep) last = candidate;
+                }
+            }
+            if (!last) {
+                return { userSent: !!newUser, ready: false, working: true, text: '' };
+            }
+            const sr = (last.querySelector('h6.sr-only')?.innerText || '').toLowerCase();
+            const working = sr.includes('working');
+            const mdNodes = Array.from(last.querySelectorAll('[data-markdown-root]'))
+                .filter(n => !n.closest('[data-testid="worked-for-collapsible"]'));
+            let text = '';
+            if (mdNodes.length > 0) {
+                text = mdNodes
+                    .map(n => (n.innerText || '').trim())
+                    .filter(Boolean)
+                    .join('\\n\\n');
+            } else {
+                const stepList = last.querySelector('[data-step-list="true"]');
+                if (stepList) {
+                    const clone = stepList.cloneNode(true);
+                    clone.querySelectorAll('[data-testid="worked-for-collapsible"], .sr-only').forEach(e => e.remove());
+                    text = (clone.innerText || '').trim();
+                }
+            }
+            return { userSent: true, ready: true, working, text };
+        }""",
+        prev_max_step,
+    )
+
+
+async def send_chunked(update: Update, text: str):
+    msg = update.effective_message
+    if not msg:
+        return
+    if not text:
+        await msg.reply_text("Cevap alındı ancak metin boş döndü. /ekran ile kontrol edebilirsin.")
+        return
+    for i in range(0, len(text), 4000):
+        await msg.reply_text(text[i : i + 4000])
+
+
+HELP_TEXT = (
+    "Antigravity Telegram Köprüsü - Komutlar\n\n"
+    "Telegram Komutları:\n"
+    "/yardim - Bu yardım listesini gösterir ve sabitler\n"
+    "/durum - Aktif IDE penceresini ve sohbet kutusunu kontrol eder\n"
+    "/model - Tüm model ve seviye seçeneklerini (Low/Med/High/Extra High) listeler; /model <no> ile seçer\n"
+    "/ekran - IDE penceresinin anlık ekran görüntüsünü atar\n"
+    "/onayla - IDE'de bekleyen Accept / Run onayını uygular\n"
+    "/reddet - IDE'de bekleyen onayı reddeder (Reject)\n"
+    "/iptal - IDE'de şu an devam eden işlemi durdurur\n"
+    "/restart - Köprüyü yeniden başlatır ve hazır olunca bildirir\n\n"
+    "Bilgisayar (PowerShell) Kısayolları:\n"
+    "ag - Eski süreci kapatır ve köprüyü başlatır\n"
+    "agstop - Çalışan köprüyü kapatır\n"
+    "agdir - Proje klasörüne geçer\n\n"
+    "Not: Köprü harici pencereden çalıştırıldığında IDE içinde başka proje açsan da çalışmaya devam eder."
+)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    await update.effective_message.reply_text(HELP_TEXT)
+
+
+async def cmd_yardim(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    sent = await update.effective_message.reply_text(HELP_TEXT)
+    try:
+        await sent.pin(disable_notification=True)
+    except Exception:
+        pass
+
+
+async def cmd_durum(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                title = await page.title()
+                frame, box = await find_chat_box(page)
+                sidebar_len = len(await get_sidebar_text(frame, box)) if box else 0
+            finally:
+                await browser.close()
+        durum = (
+            f"Sohbet kutusu hazır (son yanıt metni: {sidebar_len} karakter)"
+            if box
+            else "Sohbet kutusu görünmüyor (sağ paneli aç)"
+        )
+        await msg.reply_text(f"Bağlantı aktif.\nPencere: {title}\nDurum: {durum}")
+    except Exception as e:
+        logger.exception("/durum sırasında hata")
+        await msg.reply_text(f"IDE bağlantı hatası (IDE 9222 portuyla açık mı?): {e}")
+
+
+async def cmd_ekran(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                png_bytes = await page.screenshot(type="png")
+            finally:
+                await browser.close()
+        await msg.reply_photo(photo=png_bytes, caption="Antigravity IDE anlık görüntü")
+    except Exception as e:
+        logger.exception("/ekran sırasında hata")
+        await msg.reply_text(f"Ekran görüntüsü alınamadı: {e}")
+
+
+async def is_box_focused(box) -> bool:
+    """Klavye odağı gerçekten sohbet kutusunda mı? (iframe içinde de çalışır)"""
+    try:
+        return await box.evaluate(
+            """el => {
+                const a = el.ownerDocument.activeElement;
+                if (!a || !(a === el || el.contains(a))) return false;
+                return !a.closest('.monaco-editor, .xterm, .terminal');
+            }"""
+        )
+    except Exception:
+        return False
+
+
+async def focus_chat_box(page, frame, box) -> bool:
+    try:
+        await box.evaluate("el => el.focus()")
+        await box.click(timeout=3000)
+    except Exception:
+        try:
+            await box.evaluate("el => el.focus()")
+            await box.click(force=True, timeout=3000)
+        except Exception:
+            pass
+    await asyncio.sleep(0.15)
+    return await is_box_focused(box)
+
+
+def _format_duration(seconds: float) -> str:
+    total = max(0, int(seconds))
+    mins, secs = divmod(total, 60)
+    if mins == 0:
+        return f"{secs} sn"
+    return f"{mins} dk {secs} sn"
+
+
+async def _safe_edit_status(wait_msg, new_text: str, last_status: str) -> str:
+    if new_text == last_status:
+        return last_status
+    try:
+        await wait_msg.edit_text(new_text)
+        return new_text
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return new_text
+        logger.debug("Durum mesajı düzenlenemedi: %s", e)
+    except RetryAfter as e:
+        await asyncio.sleep(float(e.retry_after))
+    except Exception as e:
+        logger.debug("Durum mesajı güncelleme hatası: %s", e)
+    return last_status
+
+
+async def _run_prompt_job(update: Update, prompt: str, wait_msg):
+    msg = update.effective_message
+    last_status = "Antigravity IDE'ye iletildi, cevap bekleniyor..."
+    try:
+        async with get_prompt_lock():
+            async with async_playwright() as p:
+                browser, page = await get_ide_page(p)
+                last_text = ""
+                finished = False
+                try:
+                    frame, box = await find_chat_box(page)
+                    if not box:
+                        await _safe_edit_status(
+                            wait_msg,
+                            "Sağ sohbet kutusu bulunamadı. IDE'de sağ panelin açık olduğundan emin ol.",
+                            last_status,
+                        )
+                        return
+
+                    prev_max_step = await mark_existing_turns(frame)
+                    logger.info("Mesaj IDE sohbet kutusuna yazılıyor...")
+
+                    # GÜVENLİK: Odak sohbet kutusunda değilse HİÇBİR tuşa basma.
+                    # Aksi halde Ctrl+A + Backspace açık kod dosyasını siler.
+                    if not await focus_chat_box(page, frame, box):
+                        raise RuntimeError(
+                            "Sohbet kutusuna odaklanılamadı; güvenlik için tuş gönderilmedi. "
+                            "IDE'de sağ sohbet panelini açıp tekrar dene."
+                        )
+                    await page.keyboard.press("Control+A")
+                    if not await is_box_focused(box):
+                        raise RuntimeError("Odak sohbet kutusundan kaydı; işlem durduruldu.")
+                    await page.keyboard.press("Backspace")
+                    await page.keyboard.insert_text(prompt)
+
+                    if not (await box.inner_text()).strip():
+                        await box.fill(prompt)
+
+                    if not await is_box_focused(box) or not (await box.inner_text()).strip():
+                        raise RuntimeError("Mesaj sohbet kutusuna yazılamadı; Enter gönderilmedi.")
+                    await page.keyboard.press("Enter")
+                    logger.info("Mesaj gönderildi, yanıt bekleniyor...")
+
+                    await asyncio.sleep(0.8)
+                    stable_count = 0
+                    approval_notified = False
+                    start_ts = time.monotonic()
+                    last_progress_ts = start_ts
+                    step = 0
+
+                    while (time.monotonic() - start_ts) < MAX_WAIT_SECONDS:
+                        await asyncio.sleep(POLL_INTERVAL)
+                        step += 1
+                        try:
+                            resp = await get_last_agent_response(frame, prev_max_step)
+                            cancel_btn = frame.locator(
+                                '[data-tooltip-id="input-send-button-cancel-tooltip"]'
+                            )
+                            cancel_active = (
+                                await cancel_btn.count() > 0
+                                and await cancel_btn.first.is_visible()
+                            )
+                        except Exception as cdp_err:
+                            logger.warning("CDP bağlantısı yenileniyor: %s", cdp_err)
+                            try:
+                                await browser.close()
+                            except Exception:
+                                pass
+                            await asyncio.sleep(1.5)
+                            browser, page = await get_ide_page(p)
+                            frame, _ = await find_chat_box(page)
+                            if not frame:
+                                continue
+                            resp = await get_last_agent_response(frame, prev_max_step)
+                            cancel_active = False
+
+                        if not resp["ready"] and not resp["userSent"] and not cancel_active and step >= 10:
+                            raise RuntimeError(
+                                "Mesaj IDE sohbetine gönderilemedi (yeni yanıt başlamadı)."
+                            )
+
+                        if step % 2 == 0:
+                            approvals = await _scan_approval_buttons(page)
+                            if approvals["approve"]:
+                                if not approval_notified:
+                                    labels = ", ".join(dict.fromkeys(approvals["approve"]))
+                                    await msg.reply_text(
+                                        f"IDE onay bekliyor ({labels}).\n"
+                                        "Onaylamak için /onayla, reddetmek için /reddet, "
+                                        "ekranı görmek için /ekran yazabilirsin."
+                                    )
+                                    approval_notified = True
+                            else:
+                                approval_notified = False
+
+                        current = resp["text"].strip()
+                        now = time.monotonic()
+
+                        if resp["ready"] and not resp["working"] and not cancel_active and current:
+                            if current == last_text:
+                                stable_count += 1
+                                if stable_count >= 1:
+                                    finished = True
+                                    break
+                            else:
+                                stable_count = 0
+                                last_text = current
+                        else:
+                            stable_count = 0
+                            if current:
+                                last_text = current
+
+                        if (now - last_progress_ts) >= PROGRESS_INTERVAL:
+                            elapsed_str = _format_duration(now - start_ts)
+                            if approval_notified:
+                                status_text = f"Onay bekleniyor ({elapsed_str})... /onayla veya /reddet"
+                            elif current:
+                                status_text = f"Yanıt yazılıyor ({elapsed_str} | {len(current)} karakter)..."
+                            else:
+                                status_text = f"Ajan çalışıyor ({elapsed_str})..."
+                            last_status = await _safe_edit_status(wait_msg, status_text, last_status)
+                            last_progress_ts = now
+                finally:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+
+        if not finished:
+            await msg.reply_text(
+                "30 dk bekleme süresi doldu; işlem IDE'de sürüyor olabilir (/durum veya /ekran ile bakabilirsin)."
+            )
+            if last_text:
+                await send_chunked(update, last_text)
+            try:
+                await wait_msg.delete()
+            except Exception:
+                pass
+            return
+
+        logger.info("Yanıt hazır (%d karakter), Telegram'a gönderiliyor.", len(last_text))
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        await send_chunked(update, last_text)
+    except asyncio.CancelledError:
+        logger.info("Aktif prompt görevi iptal edildi.")
+        raise
+    except Exception as e:
+        logger.exception("Mesaj işlenirken hata")
+        await _safe_edit_status(wait_msg, f"Hata oluştu: {e}", last_status)
+
+
+async def handle_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    prompt = (msg.text or "").strip() if msg else ""
+    if not prompt:
+        return
+
+    wait_msg = await msg.reply_text("Antigravity IDE'ye iletildi, cevap bekleniyor...")
+    task = asyncio.create_task(_run_prompt_job(update, prompt, wait_msg))
+    _active_tasks.add(task)
+    task.add_done_callback(_active_tasks.discard)
+
+
+async def _handle_approval_command(update: Update, mode: str):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                clicked = await click_approval_button(page, mode)
+            finally:
+                await browser.close()
+        if clicked:
+            action_tr = "Onaylandı" if mode == "approve" else "Reddedildi"
+            await msg.reply_text(f"{action_tr}: {clicked}")
+        else:
+            await msg.reply_text("Şu an IDE'de bekleyen bir onay/red butonu bulunamadı.")
+    except Exception as e:
+        logger.exception("Onay komutu sırasında hata")
+        await msg.reply_text(f"İşlem yapılamadı: {e}")
+
+
+async def cmd_onayla(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _handle_approval_command(update, "approve")
+
+
+async def cmd_reddet(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _handle_approval_command(update, "reject")
+
+
+async def cmd_iptal(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                frame, _ = await find_chat_box(page)
+                if not frame:
+                    await msg.reply_text("IDE sohbet paneli bulunamadı.")
+                    return
+                cancel_btn = frame.locator('[data-tooltip-id="input-send-button-cancel-tooltip"]')
+                if await cancel_btn.count() > 0 and await cancel_btn.first.is_visible():
+                    await cancel_btn.first.click()
+                    await msg.reply_text("IDE'deki aktif işlem durduruldu.")
+                else:
+                    await msg.reply_text("Şu an durdurulacak aktif bir işlem görünmüyor.")
+            finally:
+                await browser.close()
+    except Exception as e:
+        logger.exception("/iptal sırasında hata")
+        await msg.reply_text(f"İptal edilemedi: {e}")
+
+
+async def list_or_switch_model(page, frame, choice_num: int | None = None) -> dict:
+    btn_loc = frame.locator('button[aria-label^="Select model" i]')
+    if await btn_loc.count() == 0:
+        raise RuntimeError("IDE'de model seçici butonu bulunamadı.")
+    btn = btn_loc.first
+    current = (await btn.inner_text()).strip()
+
+    if await frame.locator('[role="menu"]').count() == 0:
+        await btn.click(timeout=3000)
+        await asyncio.sleep(0.35)
+
+    try:
+        top_models = await frame.evaluate(
+            r"""() => {
+                const ignorePatterns = ['view usage', 'opens in your browser', 'upgrade to', 'google ai pro'];
+                const rootMenu = document.querySelector('[role="menu"]');
+                if (!rootMenu) return [];
+                rootMenu.querySelectorAll('[data-ag-model-idx]').forEach(e => e.removeAttribute('data-ag-model-idx'));
+                const items = Array.from(rootMenu.querySelectorAll('[role="menuitem"]'));
+                const out = [];
+                items.forEach((el) => {
+                    if (el.closest('[role="menu"]') !== rootMenu) return;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 10 || rect.height < 10) return;
+                    const lines = (el.innerText || '')
+                        .split('\n')
+                        .map(s => s.trim())
+                        .filter(s => s && s.toLowerCase() !== 'new');
+                    if (!lines.length) return;
+                    const full = lines.join(' - ');
+                    const lower = full.toLowerCase();
+                    if (ignorePatterns.some(p => lower.includes(p))) return;
+                    const idx = out.length;
+                    el.setAttribute('data-ag-model-idx', String(idx));
+                    out.push({
+                        idx,
+                        base: lines[0],
+                        full,
+                        hasPopup: el.getAttribute('aria-haspopup') === 'menu',
+                    });
+                });
+                return out;
+            }"""
+        )
+
+        options = []
+
+        for m in top_models:
+            sub_efforts = []
+            item_loc = frame.locator(f'[data-ag-model-idx="{m["idx"]}"]')
+            submenu_open = False
+            if m["hasPopup"]:
+                try:
+                    await item_loc.focus()
+                    await asyncio.sleep(0.08)
+                    await page.keyboard.press("ArrowRight")
+                    await asyncio.sleep(0.22)
+                    submenu_open = (await item_loc.get_attribute("aria-expanded")) == "true"
+                    if submenu_open:
+                        sub_efforts = await frame.evaluate(
+                            r"""() => {
+                                const menus = Array.from(document.querySelectorAll('[role="menu"]'));
+                                if (menus.length < 2) return [];
+                                const sub = menus[menus.length - 1];
+                                return Array.from(sub.querySelectorAll('[role="menuitem"], [role="menuitemradio"]'))
+                                    .map(el => (el.innerText || '').trim().split('\n')[0].trim())
+                                    .filter(Boolean);
+                            }"""
+                        )
+                except Exception:
+                    sub_efforts = []
+
+            if sub_efforts:
+                for eff in sub_efforts:
+                    opt = {
+                        "idx": m["idx"],
+                        "model": m["base"],
+                        "effort": eff,
+                        "label": f"{m['base']} — {eff}",
+                    }
+                    options.append(opt)
+                    if choice_num is not None and len(options) == choice_num:
+                        clicked = await frame.evaluate(
+                            """(wantedEffort) => {
+                                const menus = Array.from(document.querySelectorAll('[role="menu"]'));
+                                if (menus.length < 2) return false;
+                                const sub = menus[menus.length - 1];
+                                const items = Array.from(sub.querySelectorAll('[role="menuitem"], [role="menuitemradio"]'));
+                                for (const el of items) {
+                                    const txt = (el.innerText || '').trim().split('\\n')[0].trim();
+                                    if (txt.toLowerCase() === wantedEffort.toLowerCase()) {
+                                        el.click();
+                                        return true;
+                                    }
+                                }
+                                return false;
+                            }""",
+                            eff,
+                        )
+                        if not clicked:
+                            raise RuntimeError(f"Alt menüde '{eff}' seçeneğine tıklanamadı.")
+                        await asyncio.sleep(0.4)
+                        new_current = (await btn.inner_text()).strip()
+                        return {
+                            "current": new_current,
+                            "options": [o["label"] for o in options],
+                            "switched": opt["label"],
+                        }
+            else:
+                opt = {
+                    "idx": m["idx"],
+                    "model": m["base"],
+                    "effort": None,
+                    "label": m["full"],
+                }
+                options.append(opt)
+                if choice_num is not None and len(options) == choice_num:
+                    await item_loc.click(force=True, timeout=2000)
+                    await asyncio.sleep(0.4)
+                    new_current = (await btn.inner_text()).strip()
+                    return {
+                        "current": new_current,
+                        "options": [o["label"] for o in options],
+                        "switched": opt["label"],
+                    }
+
+            if submenu_open:
+                await page.keyboard.press("ArrowLeft")
+                await asyncio.sleep(0.12)
+
+        if choice_num is None:
+            return {
+                "current": current,
+                "options": [o["label"] for o in options],
+                "switched": None,
+            }
+
+        return {
+            "current": current,
+            "options": [o["label"] for o in options],
+            "switched": None,
+            "out_of_range": True,
+        }
+    finally:
+        try:
+            for _ in range(3):
+                if await frame.locator('[role="menu"]').count() == 0:
+                    break
+                await page.keyboard.press("Escape")
+                await asyncio.sleep(0.15)
+        except Exception:
+            pass
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_auth(update):
+        return
+    msg = update.effective_message
+    raw_arg = " ".join(context.args).strip() if context.args else ""
+    choice_num = None
+    if raw_arg:
+        if not raw_arg.isdigit():
+            await msg.reply_text("Lütfen sadece numara yaz. Örnek: /model 3 (listeyi görmek için /model)")
+            return
+        choice_num = int(raw_arg)
+
+    try:
+        async with async_playwright() as p:
+            browser, page = await get_ide_page(p)
+            try:
+                frame, _ = await find_chat_box(page)
+                if not frame:
+                    await msg.reply_text("IDE sohbet paneli bulunamadı.")
+                    return
+                res = await list_or_switch_model(page, frame, choice_num)
+            finally:
+                await browser.close()
+
+        options = res["options"]
+        listed = "\n".join(f"{i + 1}. {name}" for i, name in enumerate(options))
+
+        if choice_num is None:
+            await msg.reply_text(
+                f"Aktif model: {res['current']}\n\n"
+                f"Tüm modeller ve seviyeler:\n{listed}\n\n"
+                "Seçmek için sadece numara yaz: /model <numara>\n"
+                "Örnek: /model 3"
+            )
+            return
+
+        if res.get("out_of_range"):
+            await msg.reply_text(
+                f"Geçersiz numara ({choice_num}). 1 ile {len(options)} arasında bir numara yaz.\n\n"
+                f"{listed}"
+            )
+            return
+
+        await msg.reply_text(
+            f"Model değiştirildi: {res['switched']}\n"
+            f"Aktif model: {res['current']}"
+        )
+    except Exception as e:
+        logger.exception("/model sırasında hata")
+        await msg.reply_text(f"Model işlemi yapılamadı: {e}")
+
+
+async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global _exit_code
+    if not await check_auth(update):
+        return
+    await update.effective_message.reply_text("Köprü yeniden başlatılıyor...")
+    try:
+        with open(RESTART_MARKER, "w", encoding="utf-8") as f:
+            f.write("1")
+    except Exception:
+        pass
+    if os.environ.get("AG_BRIDGE_LOOP") == "1":
+        _exit_code = 42
+    else:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)])
+        _exit_code = 0
+    context.application.stop_running()
+
+
+async def post_init(application: Application):
+    await application.bot.set_my_commands(
+        [
+            BotCommand("yardim", "Tüm komutları ve kısayolları göster"),
+            BotCommand("durum", "IDE bağlantı ve sohbet durumunu kontrol et"),
+            BotCommand("model", "Aktif modeli gör veya modeller arası geçiş yap"),
+            BotCommand("ekran", "IDE ekran görüntüsü gönder"),
+            BotCommand("onayla", "IDE'de bekleyen Accept/Run onayını uygula"),
+            BotCommand("reddet", "IDE'de bekleyen onayı reddet"),
+            BotCommand("iptal", "IDE'deki aktif yanıtı durdur"),
+            BotCommand("restart", "Köprüyü kapatıp yeniden başlat"),
+        ]
+    )
+    restarted = os.path.exists(RESTART_MARKER)
+    if restarted:
+        try:
+            os.remove(RESTART_MARKER)
+        except Exception:
+            pass
+    notice = (
+        "Köprü yeniden başlatıldı ve hazır!"
+        if restarted
+        else "Antigravity köprüsü başlatıldı ve hazır!"
+    )
+    try:
+        await application.bot.send_message(chat_id=ALLOWED_USER_ID, text=notice)
+    except Exception as e:
+        logger.warning("Başlangıç bildirimi gönderilemedi: %s", e)
+
+
+async def post_shutdown(application: Application):
+    pending = [t for t in list(_active_tasks) if not t.done()]
+    for t in pending:
+        t.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Telegram bot hatası: %s", context.error, exc_info=context.error)
+
+
+def _is_placeholder_token(token: str) -> bool:
+    return not token or token in ("__TOKEN__", "BURAYA_TELEGRAM_BOT_TOKEN_YAZIN")
+
+
+def ensure_env_config(env_path: str | None = None) -> None:
+    """İlk çalıştırmada .env eksik veya boşsa terminalden sorup oluşturur."""
+    global BOT_TOKEN, ALLOWED_USER_ID, CDP_URL
+
+    env_path = env_path or os.path.join(BASE_DIR, ".env")
+    need_token = _is_placeholder_token(BOT_TOKEN)
+    need_uid = ALLOWED_USER_ID is None
+    if not need_token and not need_uid:
+        return
+
+    if not (sys.stdin and sys.stdin.isatty()):
+        if need_token:
+            raise SystemExit(
+                "HATA: TELEGRAM_BOT_TOKEN tanımlı değil. "
+                ".env dosyasını (.env.example kopyasından) oluşturup token'ını yaz."
+            )
+        raise SystemExit(
+            "HATA: ALLOWED_USER_ID geçerli bir Telegram kullanıcı ID'si değil. "
+            ".env dosyasına sayısal Telegram kullanıcı ID'ni yaz."
+        )
+
+    print("\n--- İlk Kurulum (.env) ---")
+    print("Gerekli bilgiler .env dosyasına kaydedilecek (bu dosya bilgisayarda kalır).\n")
+
+    token = BOT_TOKEN
+    if need_token:
+        print("1) Telegram'da @BotFather botuna /newbot yazıp bot token'ını al.")
+        while True:
+            entered = input("TELEGRAM_BOT_TOKEN: ").strip().strip('"').strip("'")
+            if entered and ":" in entered:
+                token = entered
+                break
+            print("Geçersiz görünüyor; token içinde ':' olmalı (örn. 123456789:ABCdef...). Tekrar dene.")
+
+    uid = ALLOWED_USER_ID
+    if need_uid:
+        print("\n2) Kendi sayısal Telegram ID'ni öğrenmek için @userinfobot'a mesaj at.")
+        while True:
+            entered = input("ALLOWED_USER_ID: ").strip()
+            if entered.isdigit():
+                uid = int(entered)
+                break
+            print("Sadece rakamlardan oluşan Telegram kullanıcı ID'ni yaz (örn. 987654321).")
+
+    cdp = CDP_URL or "http://127.0.0.1:9222"
+    extra_exe = os.environ.get("ANTIGRAVITY_EXE", "").strip()
+
+    lines = [
+        f"TELEGRAM_BOT_TOKEN={token}",
+        f"ALLOWED_USER_ID={uid}",
+        f"ANTIGRAVITY_CDP_URL={cdp}",
+    ]
+    if extra_exe:
+        lines.append(f"ANTIGRAVITY_EXE={extra_exe}")
+
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+    BOT_TOKEN = token
+    ALLOWED_USER_ID = uid
+    CDP_URL = cdp
+    os.environ["TELEGRAM_BOT_TOKEN"] = token
+    os.environ["ALLOWED_USER_ID"] = str(uid)
+    os.environ["ANTIGRAVITY_CDP_URL"] = cdp
+    print(f"\nAyarlar kaydedildi: {env_path}\n")
+
+
+def _is_cdp_ready(cdp_url: str, timeout: float = 1.5) -> bool:
+    url = f"{cdp_url.rstrip('/')}/json/version"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _find_running_antigravity() -> list[tuple[str, str]]:
+    """Çalışan Antigravity IDE süreçlerinin (ad, exe_yolu) bilgisini döndürür."""
+    if os.name != "nt":
+        return []
+    ps_cmd = (
+        "Get-CimInstance Win32_Process "
+        "-Filter \"Name = 'Antigravity IDE.exe' OR Name = 'Antigravity.exe'\" "
+        "| Select-Object -Unique Name, ExecutablePath "
+        "| ForEach-Object { \"$($_.Name)|$($_.ExecutablePath)\" }"
+    )
+    try:
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=6,
+        )
+    except Exception:
+        return []
+    found = []
+    seen = set()
+    for raw in out.splitlines():
+        raw = raw.strip()
+        if "|" not in raw:
+            continue
+        name, exe = raw.split("|", 1)
+        name, exe = name.strip(), exe.strip()
+        if name and (name, exe) not in seen:
+            seen.add((name, exe))
+            found.append((name, exe))
+    return found
+
+
+def _find_antigravity_exe(preferred: str | None = None) -> str | None:
+    candidates = []
+    if preferred:
+        candidates.append(preferred)
+    env_exe = os.environ.get("ANTIGRAVITY_EXE", "").strip().strip('"')
+    if env_exe:
+        candidates.append(env_exe)
+
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        candidates.extend(
+            [
+                os.path.join(local_app, "Programs", "Antigravity IDE", "Antigravity IDE.exe"),
+                os.path.join(local_app, "Programs", "Antigravity", "Antigravity.exe"),
+                os.path.join(prog_files, "Antigravity IDE", "Antigravity IDE.exe"),
+                os.path.join(prog_files, "Antigravity", "Antigravity.exe"),
+            ]
+        )
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity IDE",
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            ]
+        )
+
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+
+    for cmd in ("antigravity", "antigravity-ide"):
+        which = shutil.which(cmd)
+        if which:
+            return which
+    return None
+
+
+def _launch_antigravity(exe_path: str, port: int) -> None:
+    args = [exe_path, f"--remote-debugging-port={port}"]
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(
+            args,
+            creationflags=flags,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    else:
+        subprocess.Popen(
+            args,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def _close_antigravity_windows(proc_names: list[str], wait_timeout: float = 10.0) -> bool:
+    if os.name != "nt":
+        return False
+    unique_names = list(dict.fromkeys(proc_names))
+    for name in unique_names:
+        subprocess.run(
+            ["taskkill", "/IM", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    deadline = time.monotonic() + min(4.0, wait_timeout)
+    while time.monotonic() < deadline:
+        if not _find_running_antigravity():
+            return True
+        time.sleep(0.4)
+
+    for name in unique_names:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", name],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    deadline = time.monotonic() + max(2.0, wait_timeout - 4.0)
+    while time.monotonic() < deadline:
+        if not _find_running_antigravity():
+            return True
+        time.sleep(0.4)
+    return not _find_running_antigravity()
+
+
+def _wait_for_cdp(cdp_url: str, timeout: float = 25.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if _is_cdp_ready(cdp_url, timeout=1.0):
+            return True
+        time.sleep(0.8)
+    return False
+
+
+def ensure_ide_cdp_ready() -> None:
+    """Antigravity IDE 9222 portu kapalıysa IDE'yi otomatik (veya onayla) başlatır."""
+    parsed = urllib.parse.urlparse(CDP_URL)
+    host = (parsed.hostname or "127.0.0.1").lower()
+    port = parsed.port or 9222
+
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return
+
+    if _is_cdp_ready(CDP_URL):
+        return
+
+    running = _find_running_antigravity()
+    running_exe = next((exe for _, exe in running if exe and os.path.isfile(exe)), None)
+    exe_path = _find_antigravity_exe(preferred=running_exe)
+
+    if not exe_path:
+        logger.warning(
+            "Antigravity IDE portu (%d) kapalı ve kurulum yolu otomatik bulunamadı. "
+            "IDE'yi '--remote-debugging-port=%d' ile açabilir veya .env dosyasına ANTIGRAVITY_EXE ekleyebilirsin.",
+            port,
+            port,
+        )
+        return
+
+    if not running:
+        logger.info("Antigravity IDE açık değil; %d portuyla başlatılıyor: %s", port, exe_path)
+        try:
+            _launch_antigravity(exe_path, port)
+        except Exception as e:
+            logger.warning("Antigravity IDE başlatılamadı: %s", e)
+            return
+        if _wait_for_cdp(CDP_URL, timeout=25.0):
+            logger.info("Antigravity IDE hazır (port %d açık).", port)
+        else:
+            logger.warning(
+                "IDE başlatıldı ancak %d portu henüz yanıt vermedi; açıldıktan sonra bot bağlanacaktır.",
+                port,
+            )
+        return
+
+    # IDE zaten normal modda (port kapalı) çalışıyor
+    logger.warning(
+        "Antigravity IDE şu an normal modda açık, bu yüzden %d portu kapalı.",
+        port,
+    )
+    if not (sys.stdin and sys.stdin.isatty()):
+        logger.warning(
+            "Uzaktan kontrol için açık Antigravity pencerelerini kapatıp "
+            "'--remote-debugging-port=%d' ile yeniden aç.",
+            port,
+        )
+        return
+
+    print(
+        f"\nAntigravity IDE şu an normal modda açık olduğu için uzaktan bağlantı portu ({port}) kapalı."
+    )
+    print("Açık dosyalarını kaydettiysen IDE'yi kapatıp doğru portla yeniden başlatabilirim.")
+    answer = input(f"IDE'yi kapatıp {port} portuyla yeniden başlatayım mı? [E/h]: ").strip().lower()
+    if answer not in ("", "e", "evet", "y", "yes"):
+        print(
+            f"Tamam, IDE'ye dokunmadım. Hazır olduğunda IDE'yi kapatıp bu betiği tekrar açabilirsin.\n"
+        )
+        return
+
+    print("Antigravity IDE kapatılıyor...")
+    _close_antigravity_windows([name for name, _ in running])
+    print(f"Antigravity IDE {port} portuyla yeniden başlatılıyor...")
+    try:
+        _launch_antigravity(exe_path, port)
+    except Exception as e:
+        logger.warning("Antigravity IDE yeniden başlatılamadı: %s", e)
+        return
+
+    if _wait_for_cdp(CDP_URL, timeout=25.0):
+        print(f"Antigravity IDE hazır (port {port} açık).\n")
+    else:
+        print(
+            f"IDE açılıyor; {port} portu birkaç saniye içinde hazır olduğunda Telegram'dan kullanabilirsin.\n"
+        )
+
+
+def main():
+    ensure_env_config()
+    if _is_placeholder_token(BOT_TOKEN):
+        raise SystemExit(
+            "HATA: TELEGRAM_BOT_TOKEN tanımlı değil. "
+            ".env dosyasını (.env.example kopyasından) oluşturup token'ını yaz."
+        )
+    if ALLOWED_USER_ID is None:
+        raise SystemExit(
+            "HATA: ALLOWED_USER_ID geçerli bir Telegram kullanıcı ID'si değil. "
+            ".env dosyasına sayısal Telegram kullanıcı ID'ni yaz."
+        )
+
+    ensure_ide_cdp_ready()
+
+    request = HTTPXRequest(
+        connect_timeout=15.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=10.0,
+    )
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .request(request)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("yardim", cmd_yardim))
+    app.add_handler(CommandHandler("durum", cmd_durum))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("ekran", cmd_ekran))
+    app.add_handler(CommandHandler("onayla", cmd_onayla))
+    app.add_handler(CommandHandler("reddet", cmd_reddet))
+    app.add_handler(CommandHandler("iptal", cmd_iptal))
+    app.add_handler(CommandHandler("restart", cmd_restart))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_prompt))
+    app.add_error_handler(error_handler)
+    logger.info("Telegram - Antigravity köprüsü aktif. Telegram'dan mesaj gönderebilirsin...")
+    app.run_polling(drop_pending_updates=True)
+    if _exit_code != 0:
+        sys.exit(_exit_code)
+
+
+if __name__ == "__main__":
+    main()

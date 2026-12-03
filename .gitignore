@@ -1,0 +1,18 @@
+# Gizli yapılandırma ve yerel çalışma dosyaları
+.env
+.restarted
+*.lnk
+*.bak*
+
+# Python önbellek ve sanal ortamlar
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Editör / IDE dosyaları
+.vscode/
+.idea/
+*.log

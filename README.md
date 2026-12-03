@@ -1,0 +1,173 @@
+# Antigravity IDE - Telegram Köprüsü
+
+Bilgisayar başında değilken Antigravity IDE içindeki ajan sohbetini Telegram'dan yönetmek için yazdığım küçük bir köprü. Telefondan mesaj atıyorsun, köprü mesajı açık olan IDE penceresindeki sohbet kutusuna yazıp cevabı bekliyor ve bitince sana geri yolluyor.
+
+Yanıt uzunsa 4000 karakterlik parçalara bölüp atıyor, işlem uzarsa da sohbeti şişirmeden 15 saniyede bir tek durum mesajını güncelliyor. IDE dosya değişikliği ya da komut çalıştırma izni istediğinde haber veriyor; `/onayla` ya da `/reddet` yazarak onaylayabiliyorsun.
+
+## Nasıl çalışıyor, neler yapılabiliyor?
+
+Köprüyü ayağa kaldırdığında Telegram'a hazır olduğuna dair bir mesaj düşüyor.
+
+![Köprü başlangıç bildirimi](gorseller/01-baslangic.jpg)
+
+Komutların hepsini ezberlemene gerek yok; sol alttaki **Menü** butonuna basınca açıklamalarıyla birlikte liste çıkıyor.
+
+![Telegram komut menüsü](gorseller/02-menu-kisayollar.jpg)
+
+### Bağlantıyı ve açık projeyi kontrol etme (`/durum`)
+
+`/durum` yazdığında köprü o an hangi Antigravity penceresine bağlı olduğunu ve sohbet panelinin hazır olup olmadığını söylüyor.
+
+![Durum komutu çıktısı](gorseller/03-durum.jpg)
+
+### Model ve düşünme seviyesi değiştirme (`/model`)
+
+`/model` komutu IDE'deki mevcut modelleri ve `Low / Medium / High / Extra High` seviyelerini numaralı olarak listeliyor. Sadece numarasını yazarak (`/model 9` gibi) geçiş yapabiliyorsun.
+
+![Model listesi](gorseller/04-model-listesi.jpg)
+
+![Model değiştirme örneği](gorseller/05-model-gecisi.jpg)
+
+### Anlık ekran görüntüsü alma (`/ekran`)
+
+Ajan ne yapıyor, editörde hangi dosya açık görmek istersen `/ekran` yazman yeterli; pencerenin o anki görüntüsünü fotoğraf olarak gönderiyor.
+
+![Ekran görüntüsü komutu](gorseller/06-ekran.jpg)
+
+### Mesaj gönderme, yanıt alma ve onaylar
+
+Normal bir mesaj yazdığında doğrudan IDE sohbetine iletiliyor. Ajan çalışırken bekleme mesajı ara ara güncelleniyor, iş bitince IDE'deki yanıt olduğu gibi Telegram'a geliyor.
+
+![Mesaj gönderme ve çalışma durumu](gorseller/07-mesaj-gonderme.jpg)
+
+Ajan bir dosya düzenlemesi veya terminal komutu için onay bekliyorsa Telegram'dan bildirim alıyorsun.
+
+![IDE yanıtı ve onay bildirimi](gorseller/08-yanit-ve-onay.jpg)
+
+Bekleyen izni `/onayla` ile kabul edebilir, `/reddet` ile geri çevirebilir ya da o an devam eden uzun bir işlemi `/iptal` yazarak durdurabilirsin.
+
+![Onayla komutu](gorseller/09-onayla.jpg)
+
+![İptal komutu](gorseller/10-iptal.jpg)
+
+---
+
+## Kurulum ve çalıştırma
+
+Ekstra port ayarı veya kısayol düzenlemesiyle uğraşmana gerek yok.
+
+### Gereksinimler
+
+- Python 3.10 veya üzeri (kurulumda *Add Python to PATH* işaretli olsun)
+- Antigravity IDE
+- Bir Telegram bot token'ı ve kendi Telegram kullanıcı ID'n
+  - Bot token için Telegram'da `@BotFather` üzerinden `/newbot` yazman yeterli.
+  - Kendi sayısal kullanıcı ID'ni öğrenmek için `@userinfobot`'a mesaj atabilirsin. Bot başkalarına cevap vermesin diye sadece senin ID'ni kabul ediyor.
+
+### Tek adımda başlatma (Windows)
+
+Repoyu indirip `baslat.bat` dosyasına çift tıklaman (veya terminalden çalıştırman) yeterli:
+
+```powershell
+git clone https://github.com/zahidbolat/antigravity-telegram-kontrol-turkce.git
+cd antigravity-telegram-kontrol-turkce
+.\baslat.bat
+```
+
+`baslat.bat` ilk çalıştırmada kalan her şeyi kendisi halleder:
+
+1. `playwright` ve `python-telegram-bot` kurulu değilse `requirements.txt` üzerinden otomatik kurar (ekstra tarayıcı indirmez, mevcut Antigravity penceresine bağlanır).
+2. `.env` dosyası yoksa terminalde bot token'ını ve Telegram kullanıcı ID'ni sorup `.env` dosyasını kendisi oluşturur. Bu dosya `.gitignore` içinde olduğu için sadece senin bilgisayarında kalır.
+3. Antigravity IDE kapalıysa uzaktan kontrol portu (`9222`) açık şekilde kendisi başlatır. IDE o an normal modda (port kapalı) açıksa dosyalarını kaybetmemen için sorar; onay verirsen kapatıp doğru portla yeniden açar.
+
+Köprüyü kapatmak için `kapat.bat` çalıştırabilir veya terminalde `Ctrl + C` yapabilirsin. IDE'den ayrı bir pencerede çalıştığı için IDE içinde başka bir projeye geçsen bile bağlantı kopmaz.
+
+### Manuel kurulum (isteğe bağlı)
+
+İstersen adımları kendin de yapabilirsin:
+
+```powershell
+python -m pip install -r requirements.txt
+copy .env.example .env
+```
+
+`.env` içine bilgilerini yazdıktan sonra `python bridge.py` ile başlatabilirsin:
+
+```env
+TELEGRAM_BOT_TOKEN=123456789:ABCdef...
+ALLOWED_USER_ID=987654321
+ANTIGRAVITY_CDP_URL=http://127.0.0.1:9222
+```
+
+Antigravity'yi farklı bir klasöre kurduysan ve otomatik bulunamazsa `.env` içine `ANTIGRAVITY_EXE=...` satırıyla tam yolunu ekleyebilirsin. IDE'yi elle açmak istersen de şu parametreyle başlatman yeterli:
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Antigravity IDE\Antigravity IDE.exe" --remote-debugging-port=9222
+```
+
+*(Bazı kurulumlarda yol `%LOCALAPPDATA%\Programs\Antigravity\Antigravity.exe` şeklinde olabiliyor.)*
+
+---
+
+## PowerShell kısayolları (isteğe bağlı)
+
+Her seferinde klasöre girmeden herhangi bir dizinden `ag`, `agstop`, `agdir` yazabilmek için PowerShell profiline (`notepad $PROFILE`) şunları ekleyebilirsin:
+
+```powershell
+$script:AgBridgeDir = "C:\KLASOR_YOLU\antigravity-telegram-kontrol-turkce"
+
+function agstop {
+    Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" |
+        Where-Object { $_.CommandLine -like "*bridge.py*" } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+function agdir { Set-Location $script:AgBridgeDir }
+
+function ag {
+    agstop
+    Set-Location $script:AgBridgeDir
+    $env:AG_BRIDGE_LOOP = "1"
+    try {
+        while ($true) {
+            python bridge.py
+            if ($LASTEXITCODE -ne 42) { break }
+            Start-Sleep -Seconds 1
+        }
+    } finally {
+        Remove-Item Env:AG_BRIDGE_LOOP -ErrorAction SilentlyContinue
+    }
+}
+```
+
+---
+
+## Komut özeti
+
+| Komut | Ne işe yarar |
+| :--- | :--- |
+| `/yardim` (`/start`) | Komut listesini gösterir ve mesajı sohbete sabitler |
+| `/durum` | Bağlı IDE penceresini ve sohbet kutusunu kontrol eder |
+| `/model` | Modelleri ve seviyeleri listeler, `/model <no>` ile değiştirir |
+| `/ekran` | IDE penceresinin o anki ekran görüntüsünü yollar |
+| `/onayla` | Bekleyen `Accept` / `Run` / `Allow` butonuna tıklar |
+| `/reddet` | Bekleyen onayı reddeder |
+| `/iptal` | IDE'de o an devam eden ajan işlemini durdurur |
+| `/restart` | Köprüyü yeniden başlatır |
+| *Düz metin* | Doğrudan IDE sohbetine yazılır, yanıt Telegram'a döner |
+
+---
+
+## Klasör içeriği
+
+```text
+.
+├── bridge.py          # Telegram ve Antigravity CDP arasındaki ana köprü
+├── baslat.bat         # Paket kontrolü, eski süreç temizliği ve otomatik başlatıcı
+├── kapat.bat          # Çalışan köprü sürecini durdurur
+├── requirements.txt   # Gerekli Python paketleri
+├── .env.example       # Ortam değişkenleri için şablon
+├── .gitignore         # .env ve geçici dosyaları dışarıda bırakır
+├── gorseller/         # README içinde kullanılan ekran görüntüleri
+└── README.md
+```
