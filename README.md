@@ -171,3 +171,17 @@ function ag {
 ├── gorseller/         # README içinde kullanılan ekran görüntüleri
 └── README.md
 ```
+
+---
+
+## Sürüm notları ve çözülen hatalar
+
+### v1.1.0
+- **İptal sonrası kilitlenme giderildi:** IDE tarafında işlem iptal edildiğinde (`User cancelled agent execution`) veya ajan boş dönüp durduğunda köprüdeki bekleme döngüsü artık hemen çıkıyor ve kilidi bırakıyor. Önceden ilk iptalden sonra sonraki mesajlar uzun süre kuyrukta bekliyordu.
+- **`/iptal` kuyruğu da temizliyor:** Komut hem IDE'deki durdurma butonuna basıyor hem de o sırada kilit tutan ya da sırada bekleyen görevleri sonlandırıyor.
+- **Sıra durum mesajı netleştirildi:** Önceki bir işlem devam ederken yeni mesaj gelirse önce sıraya alındığını yazıyor, mesaj IDE'ye gerçekten girince `"Antigravity IDE'ye iletildi, cevap bekleniyor..."` olarak güncelleniyor.
+
+### v1.0.0
+- **İlk kurulum ve `9222` otomatiği:** `baslat.bat` eksik paketleri kuruyor; `bridge.py` `.env` yoksa terminalden sorup oluşturuyor ve Antigravity'yi `--remote-debugging-port=9222` ile kendisi açabiliyor (normal modda açıksa onay alıp yeniden başlatıyor).
+- **Editör odak güvenliği:** Sohbet kutusu seçilirken yanlışlıkla kod editörünün veya terminalin gizli `textarea` alanına odaklanıp açık dosyadaki kodu silme riski kaldırıldı (`is_box_focused` kontrolü eklendi; odak sohbet kutusunda değilse tuş gönderilmiyor).
+- **Tam Telegram kontrolü:** `/durum`, `/model`, `/ekran`, `/onayla`, `/reddet`, `/iptal`, `/restart` komutları, 4000 karakterlik otomatik yanıt bölme ve uzun görevlerde 15 saniyede bir canlı durum güncellemesi.
